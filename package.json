@@ -7,9 +7,15 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "mcp": "cd mcp-server && node index.js",
-    "mcp:install": "cd mcp-server && npm install",
-    "mcp:inspect": "cd mcp-server && npx @modelcontextprotocol/inspector node index.js"
+    "build:packages": "pnpm --filter './backend/packages/*' build",
+    "build:backend": "pnpm --filter './backend/**' build",
+    "build:frontend": "pnpm --filter '@orbit/frontend' build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "lint:ts": "eslint backend frontend",
+    "format": "prettier --write \"backend/**/*.{ts,tsx,json,md}\" \"frontend/**/*.{ts,tsx,json,css,md}\" tsconfig.base.json",
+    "format:check": "prettier --check \"backend/**/*.{ts,tsx,json,md}\" \"frontend/**/*.{ts,tsx,json,css,md}\" tsconfig.base.json",
+    "test:workspace": "pnpm -r --if-present test",
+    "proto:generate": "pnpm --filter @orbit/proto generate"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
@@ -23,7 +29,14 @@
     "uuid": "^13.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.4",
     "eslint": "^9",
-    "eslint-config-next": "16.1.6"
+    "eslint-config-next": "16.1.6",
+    "eslint-config-prettier": "^10.1.1",
+    "prettier": "^3.5.3",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.29.0",
+    "vitest": "^3.1.1"
   }
 }

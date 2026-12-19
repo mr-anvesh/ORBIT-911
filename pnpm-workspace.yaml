@@ -1,0 +1,8 @@
+packages:
+  - 'frontend'
+  - 'backend/packages/*'
+  - 'backend/gateway'
+  - 'backend/services/*'
+  - 'backend/workers/*'
+allowBuilds:
+  esbuild: true

@@ -42,3 +42,10 @@ next-env.d.ts
 
 /old implementation
 .omx
+
+# monorepo / workspace artifacts
+dist/
+backend/packages/proto/src/generated/
+decisions.tsv
+.audit/
+*.local
