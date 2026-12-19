@@ -64,6 +64,12 @@ importers:
         specifier: ^3.1.1
         version: 3.2.7(supports-color@7.2.0)(tsx@4.23.16)
 
+  backend/packages/contracts:
+    dependencies:
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
+
 packages:
 
   '@babel/code-frame@7.29.20':
