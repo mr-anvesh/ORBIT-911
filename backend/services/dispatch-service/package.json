@@ -1,0 +1,33 @@
+{
+  "name": "@orbit/dispatch-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/app.js",
+  "types": "./dist/app.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/app.d.ts",
+      "default": "./dist/app.js"
+    }
+  },
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "node dist/server.js",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.13.4",
+    "@orbit/auth-middleware": "workspace:*",
+    "@orbit/contracts": "workspace:*",
+    "@orbit/db": "workspace:*",
+    "@orbit/observability": "workspace:*",
+    "@orbit/proto": "workspace:*",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3"
+  }
+}
