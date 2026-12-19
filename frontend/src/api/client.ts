@@ -304,8 +304,10 @@ export class OrbitApiClient {
     });
   }
 
-  public getAdminSession(): Promise<AdminSession> {
-    return this.request('/v1/auth/admin/session', AdminSessionSchema);
+  public async getAdminSession(): Promise<AdminSession> {
+    const wrappedSchema = z.union([z.object({ user: AdminSessionSchema }), AdminSessionSchema]);
+    const result = await this.request('/v1/auth/admin/session', wrappedSchema);
+    return 'user' in result ? result.user : result;
   }
 
   public createCallSession(input: CreateCallSessionInput = {}): Promise<CreateCallSessionResponse> {

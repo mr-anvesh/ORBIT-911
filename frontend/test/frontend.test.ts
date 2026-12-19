@@ -46,6 +46,28 @@ describe('OrbitApiClient', () => {
     expect(init?.method).toBe('POST');
   });
 
+  it('unwraps { user } envelope from GET /v1/auth/admin/session', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          user: {
+            userId: '11111111-1111-4111-8111-111111111111',
+            email: 'admin@orbit.dev',
+            role: 'admin',
+            jurisdictionId: '22222222-2222-4222-8222-222222222222',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+
+    const client = new OrbitApiClient({ baseUrl: '', fetchFn: fetchMock });
+    const session = await client.getAdminSession();
+
+    expect(session.email).toBe('admin@orbit.dev');
+    expect(session.role).toBe('admin');
+  });
+
   it('sends Idempotency-Key header on dispatch and parses structured ApiError payloads', async () => {
     const fetchMock = vi
       .fn<typeof fetch>()
