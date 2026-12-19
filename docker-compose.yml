@@ -1,3 +1,14 @@
+x-backend-env: &backend_db_env
+  DATABASE_URL: ${DATABASE_URL:-postgresql://orbit:orbit_dev_password@pgbouncer:5432/orbit?pgbouncer=true}
+  DIRECT_URL: ${DIRECT_URL:-postgresql://orbit:orbit_dev_password@postgres:5432/orbit}
+
+x-sqs-env: &backend_sqs_env
+  SQS_REGION: ${SQS_REGION:-us-east-1}
+  SQS_ENDPOINT: ${SQS_ENDPOINT:-http://elasticmq:9324}
+  SQS_BASE_QUEUE_URL: ${SQS_BASE_QUEUE_URL:-http://elasticmq:9324/000000000000}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+
 services:
   postgres:
     image: postgis/postgis:16-3.4-alpine
@@ -53,6 +64,352 @@ services:
     volumes:
       - ./infra/local/elasticmq.conf:/etc/elasticmq/elasticmq.conf:ro
     command: ["-Dconfig.file=/etc/elasticmq/elasticmq.conf"]
+
+  # ---------------------------------------------------------------------------
+  # Full-stack application services & workers (opt-in via: --profile app)
+  # Note: notification-worker is not yet present in backend/workers/; the
+  # notification-send queue is provisioned in ElasticMQ and Terraform.
+  # ---------------------------------------------------------------------------
+
+  auth-service:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/services/auth-service
+    ports:
+      - "50051:50051"
+    environment:
+      <<: *backend_db_env
+      GRPC_HOST: 0.0.0.0
+      GRPC_PORT: "50051"
+      BCRYPT_ROUNDS: ${BCRYPT_ROUNDS:-12}
+      JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-orbit-platform}
+      ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-900}
+      REFRESH_TOKEN_TTL_SECONDS: ${REFRESH_TOKEN_TTL_SECONDS:-604800}
+      TRACKING_TOKEN_TTL_SECONDS: ${TRACKING_TOKEN_TTL_SECONDS:-86400}
+      RSA_PRIVATE_KEY_PEM: ${RSA_PRIVATE_KEY_PEM:-}
+      RSA_PUBLIC_KEY_PEM: ${RSA_PUBLIC_KEY_PEM:-}
+      RSA_KEY_ID: ${RSA_KEY_ID:-orbit-auth-rsa-1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+
+  intake-service:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/services/intake-service
+    ports:
+      - "50052:50052"
+    environment:
+      <<: *backend_db_env
+      GRPC_HOST: 0.0.0.0
+      GRPC_PORT: "50052"
+      DEFAULT_JURISDICTION_ID: ${DEFAULT_JURISDICTION_ID:-}
+      TRACKING_TOKEN_SECRET: ${TRACKING_TOKEN_SECRET:-orbit-local-dev-tracking-secret-change-me}
+      TRACKING_TOKEN_TTL_SECONDS: ${TRACKING_TOKEN_TTL_SECONDS:-86400}
+      JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-orbit-platform}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+
+  incident-service:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/services/incident-service
+    ports:
+      - "50053:50053"
+    environment:
+      <<: *backend_db_env
+      GRPC_HOST: 0.0.0.0
+      GRPC_PORT: "50053"
+      DEFAULT_PAGE_LIMIT: ${DEFAULT_PAGE_LIMIT:-25}
+      MAX_PAGE_LIMIT: ${MAX_PAGE_LIMIT:-100}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+
+  location-service:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/services/location-service
+    ports:
+      - "50055:50055"
+    environment:
+      <<: *backend_db_env
+      GRPC_HOST: 0.0.0.0
+      GRPC_PORT: "50055"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
+      ETA_CACHE_TTL_SECONDS: ${ETA_CACHE_TTL_SECONDS:-60}
+      DEFAULT_CANDIDATE_RADIUS_METERS: ${DEFAULT_CANDIDATE_RADIUS_METERS:-25000}
+      MAX_LOCATION_STALENESS_SECONDS: ${MAX_LOCATION_STALENESS_SECONDS:-30}
+      GOOGLE_MAPS_TIMEOUT_MS: ${GOOGLE_MAPS_TIMEOUT_MS:-5000}
+      GOOGLE_MAPS_BREAKER_FAILURE_THRESHOLD: ${GOOGLE_MAPS_BREAKER_FAILURE_THRESHOLD:-3}
+      GOOGLE_MAPS_BREAKER_COOLDOWN_MS: ${GOOGLE_MAPS_BREAKER_COOLDOWN_MS:-30000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+  dispatch-service:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/services/dispatch-service
+    ports:
+      - "50054:50054"
+    environment:
+      <<: *backend_db_env
+      GRPC_HOST: 0.0.0.0
+      GRPC_PORT: "50054"
+      LOCATION_SERVICE_ADDR: location-service:50055
+      ATTEMPT_DEADLINE_SECONDS: ${ATTEMPT_DEADLINE_SECONDS:-45}
+      CANDIDATE_RADIUS_METERS: ${CANDIDATE_RADIUS_METERS:-25000}
+      CANDIDATE_MAX_STALENESS_SECONDS: ${CANDIDATE_MAX_STALENESS_SECONDS:-30}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      location-service:
+        condition: service_started
+
+  gateway:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/gateway
+    ports:
+      - "4000:4000"
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: "4000"
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      AUTH_SERVICE_ADDR: auth-service:50051
+      INTAKE_SERVICE_ADDR: intake-service:50052
+      INCIDENT_SERVICE_ADDR: incident-service:50053
+      DISPATCH_SERVICE_ADDR: dispatch-service:50054
+      LOCATION_SERVICE_ADDR: location-service:50055
+      JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-orbit-platform}
+      GRPC_DEFAULT_DEADLINE_MS: ${GRPC_DEFAULT_DEADLINE_MS:-1500}
+      RATE_LIMIT_MAX_REQUESTS: ${RATE_LIMIT_MAX_REQUESTS:-100}
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-60000}
+      VAPI_WEBHOOK_SECRET: ${VAPI_WEBHOOK_SECRET:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      auth-service:
+        condition: service_started
+      intake-service:
+        condition: service_started
+      incident-service:
+        condition: service_started
+      dispatch-service:
+        condition: service_started
+      location-service:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:4000/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  realtime-gateway:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/services/realtime-gateway
+    ports:
+      - "4010:4010"
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      HOST: 0.0.0.0
+      PORT: "4010"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      HEARTBEAT_INTERVAL_MS: ${HEARTBEAT_INTERVAL_MS:-25000}
+      JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-orbit-platform}
+      AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://gateway:4000/v1/auth/.well-known/jwks.json}
+      ADMIN_JWT_COOKIE_NAME: ${ADMIN_JWT_COOKIE_NAME:-orbit_admin_jwt}
+      TRACKING_TOKEN_SECRET: ${TRACKING_TOKEN_SECRET:-orbit-local-dev-tracking-secret-change-me}
+      MAX_CONNECTIONS_PER_ROOM: ${MAX_CONNECTIONS_PER_ROOM:-5000}
+      WS_MAX_PAYLOAD_BYTES: ${WS_MAX_PAYLOAD_BYTES:-65536}
+    depends_on:
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:4010/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  outbox-relay:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/workers/outbox-relay
+    environment:
+      <<: [*backend_db_env, *backend_sqs_env]
+      POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-500}
+      BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-25}
+      LEASE_SECONDS: ${OUTBOX_LEASE_SECONDS:-30}
+      MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      elasticmq:
+        condition: service_started
+
+  enrichment-worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/workers/enrichment-worker
+    environment:
+      <<: [*backend_db_env, *backend_sqs_env]
+      NODE_ENV: ${NODE_ENV:-development}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      elasticmq:
+        condition: service_started
+
+  telephony-worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/workers/telephony-worker
+    environment:
+      <<: [*backend_db_env, *backend_sqs_env]
+      NODE_ENV: ${NODE_ENV:-development}
+      DEMO_MODE: ${DEMO_MODE:-false}
+      VAPI_API_KEY: ${VAPI_API_KEY:-}
+      VAPI_PHONE_NUMBER_ID: ${VAPI_PHONE_NUMBER_ID:-}
+      VAPI_ASSISTANT_ID: ${VAPI_ASSISTANT_ID:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_PHONE_NUMBER: ${TWILIO_PHONE_NUMBER:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      elasticmq:
+        condition: service_started
+
+  escalation-worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/workers/escalation-worker
+    environment:
+      <<: [*backend_db_env, *backend_sqs_env]
+      SCAN_INTERVAL_MS: ${ESCALATION_SCAN_INTERVAL_MS:-5000}
+      BATCH_SIZE: ${ESCALATION_BATCH_SIZE:-50}
+      MAX_ASSIGNMENT_ATTEMPTS: ${MAX_ASSIGNMENT_ATTEMPTS:-3}
+      UNKNOWN_RECONCILE_GRACE_SECONDS: ${UNKNOWN_RECONCILE_GRACE_SECONDS:-60}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      elasticmq:
+        condition: service_started
+
+  location-sink-worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        SERVICE_PATH: backend/workers/location-sink-worker
+    environment:
+      <<: *backend_db_env
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      STREAM_NAME: ${LOCATION_STREAM_NAME:-orbit:stream:location_ingest}
+      CONSUMER_GROUP: ${LOCATION_CONSUMER_GROUP:-location-sink}
+      BATCH_SIZE: ${LOCATION_SINK_BATCH_SIZE:-100}
+      POLL_BLOCK_MS: ${LOCATION_SINK_POLL_BLOCK_MS:-1000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+  frontend:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_WS_BASE_URL: ${VITE_WS_BASE_URL:-}
+        VITE_VAPI_PUBLIC_KEY: ${VITE_VAPI_PUBLIC_KEY:-}
+        VITE_VAPI_ASSISTANT_ID: ${VITE_VAPI_ASSISTANT_ID:-}
+        VITE_GOOGLE_MAPS_API_KEY: ${VITE_GOOGLE_MAPS_API_KEY:-}
+        VITE_GOOGLE_MAPS_MAP_ID: ${VITE_GOOGLE_MAPS_MAP_ID:-ORBIT_TACTICAL_MAP}
+    ports:
+      - "5173:8080"
+    depends_on:
+      gateway:
+        condition: service_started
+      realtime-gateway:
+        condition: service_started
 
 volumes:
   orbit_postgres_data:
