@@ -1,11 +1,16 @@
 import { Writable } from 'node:stream';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createGrpcClaimsMetadata } from '@orbit/auth-middleware';
 import {
   parseIncidentId,
   parseJurisdictionId,
   parseResponderId,
   parseSeqNumber,
   parseUnitId,
+  parseUserId,
+  type JurisdictionId,
+  type UserId,
+  type UserRole,
 } from '@orbit/contracts';
 import { createLogger } from '@orbit/observability';
 import {
@@ -39,9 +44,26 @@ const RESPONDER_A = parseResponderId('22222222-2222-4222-8222-222222222222');
 const RESPONDER_B = parseResponderId('33333333-3333-4333-8333-333333333333');
 const RESPONDER_C = parseResponderId('44444444-4444-4444-8444-444444444444');
 const INCIDENT_ID = parseIncidentId('55555555-5555-4555-8555-555555555555');
+const DISPATCHER_ID = parseUserId('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
 const UNIT_A = parseUnitId('POL-01');
 const UNIT_B = parseUnitId('POL-02');
 const UNIT_C = parseUnitId('AMB-01');
+
+function makeAuthMetadata(options?: {
+  readonly userId?: UserId;
+  readonly role?: UserRole;
+  readonly jurisdictionId?: JurisdictionId;
+  readonly correlationId?: string;
+}): Metadata {
+  return createGrpcClaimsMetadata(
+    {
+      userId: options?.userId ?? DISPATCHER_ID,
+      userRole: options?.role ?? 'dispatcher',
+      jurisdictionId: options?.jurisdictionId ?? JURISDICTION_ID,
+    },
+    options?.correlationId ?? 'corr-location-test-001'
+  );
+}
 
 function unaryCall<TReq, TRes>(
   fn: (
@@ -193,14 +215,19 @@ describe('@orbit/location-service gRPC microservice', () => {
   });
 
   it('SetResponderDuty validates duty status, serviceType, and E.164 phoneNumber', async () => {
-    const onDuty = await unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-      responderId: RESPONDER_A,
-      unitId: UNIT_A,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      phoneNumber: '+15551234567',
-      status: 'on-duty',
-    });
+    const authMetadata = makeAuthMetadata();
+    const onDuty = await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        phoneNumber: '+15551234567',
+        status: 'on-duty',
+      },
+      authMetadata
+    );
 
     expect(onDuty).toEqual({
       responderId: RESPONDER_A,
@@ -209,54 +236,69 @@ describe('@orbit/location-service gRPC microservice', () => {
       updatedAt: new Date(currentNowMs).toISOString(),
     });
 
-    const busy = await unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-      responderId: RESPONDER_B,
-      unitId: UNIT_B,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      phoneNumber: '',
-      status: 'busy',
-    });
+    const busy = await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_B,
+        unitId: UNIT_B,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        phoneNumber: '',
+        status: 'busy',
+      },
+      authMetadata
+    );
     expect(busy.status).toBe('busy');
 
-    const offDuty = await unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-      responderId: RESPONDER_C,
-      unitId: UNIT_C,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'ambulance',
-      phoneNumber: '',
-      status: 'off-duty',
-    });
+    const offDuty = await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_C,
+        unitId: UNIT_C,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'ambulance',
+        phoneNumber: '',
+        status: 'off-duty',
+      },
+      authMetadata
+    );
     expect(offDuty.status).toBe('off-duty');
 
     // Missing phone on on-duty -> INVALID_ARGUMENT
     await expect(
-      unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-        responderId: RESPONDER_A,
-        unitId: UNIT_A,
-        jurisdictionId: JURISDICTION_ID,
-        serviceType: 'police',
-        phoneNumber: '',
-        status: 'on-duty',
-      })
+      unaryCall(
+        locationClient.setResponderDuty.bind(locationClient),
+        {
+          responderId: RESPONDER_A,
+          unitId: UNIT_A,
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          phoneNumber: '',
+          status: 'on-duty',
+        },
+        authMetadata
+      )
     ).rejects.toMatchObject({ code: GrpcStatus.INVALID_ARGUMENT });
 
     // Invalid duty status -> INVALID_ARGUMENT
     await expect(
-      unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-        responderId: RESPONDER_A,
-        unitId: UNIT_A,
-        jurisdictionId: JURISDICTION_ID,
-        serviceType: 'police',
-        phoneNumber: '+15551234567',
-        status: 'sleeping',
-      })
+      unaryCall(
+        locationClient.setResponderDuty.bind(locationClient),
+        {
+          responderId: RESPONDER_A,
+          unitId: UNIT_A,
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          phoneNumber: '+15551234567',
+          status: 'sleeping',
+        },
+        authMetadata
+      )
     ).rejects.toMatchObject({ code: GrpcStatus.INVALID_ARGUMENT });
   });
 
   it('IngestLocation accepts monotonic seq, rejects stale/duplicate seq, and rejects invalid coordinates', async () => {
-    const metadata = new Metadata();
-    metadata.set(ORBIT_METADATA_KEYS.correlationId, 'corr-ingest-001');
+    const metadata = makeAuthMetadata({ correlationId: 'corr-ingest-001' });
 
     const observedAt = new Date(currentNowMs).toISOString();
     const first = await unaryCall(
@@ -278,46 +320,58 @@ describe('@orbit/location-service gRPC microservice', () => {
 
     expect(first).toEqual({ accepted: true, rejectionReason: '', latestSeq: 10 });
 
-    const duplicate = await unaryCall(locationClient.ingestLocation.bind(locationClient), {
-      responderId: RESPONDER_A,
-      unitId: UNIT_A,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      lat: 28.614,
-      lng: 77.2091,
-      accuracyMeters: 5,
-      headingDegrees: 90,
-      observedAt,
-      seq: 10,
-    });
+    const duplicate = await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        lat: 28.614,
+        lng: 77.2091,
+        accuracyMeters: 5,
+        headingDegrees: 90,
+        observedAt,
+        seq: 10,
+      },
+      metadata
+    );
     expect(duplicate).toEqual({ accepted: false, rejectionReason: 'stale_seq', latestSeq: 10 });
 
-    const older = await unaryCall(locationClient.ingestLocation.bind(locationClient), {
-      responderId: RESPONDER_A,
-      unitId: UNIT_A,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      lat: 28.614,
-      lng: 77.2091,
-      accuracyMeters: 5,
-      headingDegrees: 90,
-      observedAt,
-      seq: 7,
-    });
+    const older = await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        lat: 28.614,
+        lng: 77.2091,
+        accuracyMeters: 5,
+        headingDegrees: 90,
+        observedAt,
+        seq: 7,
+      },
+      metadata
+    );
     expect(older).toEqual({ accepted: false, rejectionReason: 'stale_seq', latestSeq: 10 });
 
-    const newer = await unaryCall(locationClient.ingestLocation.bind(locationClient), {
-      responderId: RESPONDER_A,
-      unitId: UNIT_A,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      lat: 28.615,
-      lng: 77.21,
-      accuracyMeters: 4,
-      headingDegrees: 180,
-      observedAt,
-      seq: 11,
-    });
+    const newer = await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        lat: 28.615,
+        lng: 77.21,
+        accuracyMeters: 4,
+        headingDegrees: 180,
+        observedAt,
+        seq: 11,
+      },
+      metadata
+    );
     expect(newer).toEqual({ accepted: true, rejectionReason: '', latestSeq: 11 });
 
     // Only the 2 accepted updates are appended to the stream
@@ -326,111 +380,148 @@ describe('@orbit/location-service gRPC microservice', () => {
 
     // Invalid coordinates -> INVALID_ARGUMENT
     await expect(
-      unaryCall(locationClient.ingestLocation.bind(locationClient), {
-        responderId: RESPONDER_A,
-        unitId: UNIT_A,
-        jurisdictionId: JURISDICTION_ID,
-        serviceType: 'police',
-        lat: 91,
-        lng: 77.21,
-        accuracyMeters: 4,
-        headingDegrees: 180,
-        observedAt,
-        seq: 12,
-      })
+      unaryCall(
+        locationClient.ingestLocation.bind(locationClient),
+        {
+          responderId: RESPONDER_A,
+          unitId: UNIT_A,
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          lat: 91,
+          lng: 77.21,
+          accuracyMeters: 4,
+          headingDegrees: 180,
+          observedAt,
+          seq: 12,
+        },
+        metadata
+      )
     ).rejects.toMatchObject({ code: GrpcStatus.INVALID_ARGUMENT });
 
     await expect(
-      unaryCall(locationClient.ingestLocation.bind(locationClient), {
-        responderId: RESPONDER_A,
-        unitId: UNIT_A,
-        jurisdictionId: JURISDICTION_ID,
-        serviceType: 'police',
-        lat: 28.6,
-        lng: -181,
-        accuracyMeters: 4,
-        headingDegrees: 180,
-        observedAt,
-        seq: 12,
-      })
+      unaryCall(
+        locationClient.ingestLocation.bind(locationClient),
+        {
+          responderId: RESPONDER_A,
+          unitId: UNIT_A,
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          lat: 28.6,
+          lng: -181,
+          accuracyMeters: 4,
+          headingDegrees: 180,
+          observedAt,
+          seq: 12,
+        },
+        metadata
+      )
     ).rejects.toMatchObject({ code: GrpcStatus.INVALID_ARGUMENT });
   });
 
   it('FindNearestFreeCandidates returns fresh on-duty units within radius and excludes busy/stale units', async () => {
+    const authMetadata = makeAuthMetadata();
     const freshObservedAt = new Date(currentNowMs - 5_000).toISOString();
     const staleObservedAt = new Date(currentNowMs - 45_000).toISOString();
 
-    await unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-      responderId: RESPONDER_A,
-      unitId: UNIT_A,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      phoneNumber: '+15551234567',
-      status: 'on-duty',
-    });
-    await unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-      responderId: RESPONDER_B,
-      unitId: UNIT_B,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      phoneNumber: '+15557654321',
-      status: 'busy',
-    });
-    await unaryCall(locationClient.setResponderDuty.bind(locationClient), {
-      responderId: RESPONDER_C,
-      unitId: UNIT_C,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      phoneNumber: '+15559999999',
-      status: 'on-duty',
-    });
+    await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        phoneNumber: '+15551234567',
+        status: 'on-duty',
+      },
+      authMetadata
+    );
+    await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_B,
+        unitId: UNIT_B,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        phoneNumber: '+15557654321',
+        status: 'busy',
+      },
+      authMetadata
+    );
+    await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_C,
+        unitId: UNIT_C,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        phoneNumber: '+15559999999',
+        status: 'on-duty',
+      },
+      authMetadata
+    );
 
-    await unaryCall(locationClient.ingestLocation.bind(locationClient), {
-      responderId: RESPONDER_A,
-      unitId: UNIT_A,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      lat: 28.616,
-      lng: 77.21,
-      accuracyMeters: 5,
-      headingDegrees: 0,
-      observedAt: freshObservedAt,
-      seq: 20,
-    });
-    await unaryCall(locationClient.ingestLocation.bind(locationClient), {
-      responderId: RESPONDER_B,
-      unitId: UNIT_B,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      lat: 28.614,
-      lng: 77.209,
-      accuracyMeters: 5,
-      headingDegrees: 0,
-      observedAt: freshObservedAt,
-      seq: 20,
-    });
-    await unaryCall(locationClient.ingestLocation.bind(locationClient), {
-      responderId: RESPONDER_C,
-      unitId: UNIT_C,
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      lat: 28.6145,
-      lng: 77.2095,
-      accuracyMeters: 5,
-      headingDegrees: 0,
-      observedAt: staleObservedAt,
-      seq: 20,
-    });
+    await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        lat: 28.616,
+        lng: 77.21,
+        accuracyMeters: 5,
+        headingDegrees: 0,
+        observedAt: freshObservedAt,
+        seq: 20,
+      },
+      authMetadata
+    );
+    await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_B,
+        unitId: UNIT_B,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        lat: 28.614,
+        lng: 77.209,
+        accuracyMeters: 5,
+        headingDegrees: 0,
+        observedAt: freshObservedAt,
+        seq: 20,
+      },
+      authMetadata
+    );
+    await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_C,
+        unitId: UNIT_C,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        lat: 28.6145,
+        lng: 77.2095,
+        accuracyMeters: 5,
+        headingDegrees: 0,
+        observedAt: staleObservedAt,
+        seq: 20,
+      },
+      authMetadata
+    );
 
-    const result = await unaryCall(locationClient.findNearestFreeCandidates.bind(locationClient), {
-      jurisdictionId: JURISDICTION_ID,
-      serviceType: 'police',
-      targetLat: 28.6139,
-      targetLng: 77.209,
-      radiusMeters: 5_000,
-      limit: 5,
-      maxStalenessSeconds: 30,
-    });
+    const result = await unaryCall(
+      locationClient.findNearestFreeCandidates.bind(locationClient),
+      {
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        targetLat: 28.6139,
+        targetLng: 77.209,
+        radiusMeters: 5_000,
+        limit: 5,
+        maxStalenessSeconds: 30,
+      },
+      authMetadata
+    );
 
     expect(result.fallbackUsed).toBe(false);
     expect(result.candidates).toHaveLength(1);
@@ -438,7 +529,215 @@ describe('@orbit/location-service gRPC microservice', () => {
     expect(result.candidates[0]?.phoneNumber).toBe('+15551234567');
   });
 
+  it('NearbyPlaces RPC returns mapped places and validates coords, radius, and maxResultCount', async () => {
+    const authMetadata = makeAuthMetadata({ role: 'responder', userId: parseUserId(RESPONDER_A) });
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        places: [
+          {
+            id: 'place-rpc-1',
+            displayName: { text: 'City Trauma Center' },
+            formattedAddress: '42 Emergency Way',
+            location: { latitude: 28.621, longitude: 77.211 },
+            types: ['hospital', 'health'],
+          },
+        ],
+      })
+    );
+
+    const res = await unaryCall(
+      locationClient.nearbyPlaces.bind(locationClient),
+      {
+        lat: 28.6139,
+        lng: 77.209,
+        radiusMeters: 3_000,
+        includedTypes: ['hospital'],
+        maxResultCount: 5,
+      },
+      authMetadata
+    );
+
+    expect(res).toEqual({
+      places: [
+        {
+          id: 'place-rpc-1',
+          name: 'City Trauma Center',
+          address: '42 Emergency Way',
+          lat: 28.621,
+          lng: 77.211,
+          types: ['hospital', 'health'],
+        },
+      ],
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [calledUrl, calledInit] = fetchMock.mock.calls[0] ?? [];
+    expect(calledUrl).toBe('https://places.googleapis.com/v1/places:searchNearby');
+    expect(JSON.parse(calledInit?.body as string)).toEqual({
+      locationRestriction: {
+        circle: {
+          center: { latitude: 28.6139, longitude: 77.209 },
+          radius: 3_000,
+        },
+      },
+      maxResultCount: 5,
+      includedTypes: ['hospital'],
+    });
+
+    // Invalid coordinates -> INVALID_ARGUMENT
+    await expect(
+      unaryCall(
+        locationClient.nearbyPlaces.bind(locationClient),
+        {
+          lat: 95,
+          lng: 77.209,
+          radiusMeters: 3_000,
+          includedTypes: [],
+          maxResultCount: 5,
+        },
+        authMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.INVALID_ARGUMENT });
+
+    // Out-of-range radiusMeters -> INVALID_ARGUMENT
+    await expect(
+      unaryCall(
+        locationClient.nearbyPlaces.bind(locationClient),
+        {
+          lat: 28.6139,
+          lng: 77.209,
+          radiusMeters: 60_000,
+          includedTypes: [],
+          maxResultCount: 5,
+        },
+        authMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.INVALID_ARGUMENT });
+
+    // Out-of-range maxResultCount -> INVALID_ARGUMENT
+    await expect(
+      unaryCall(
+        locationClient.nearbyPlaces.bind(locationClient),
+        {
+          lat: 28.6139,
+          lng: 77.209,
+          radiusMeters: 1_000,
+          includedTypes: [],
+          maxResultCount: 25,
+        },
+        authMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.INVALID_ARGUMENT });
+  });
+
+  it('enforces gRPC RBAC claims on FindNearestFreeCandidates, NearbyPlaces, and IngestLocation ownership', async () => {
+    const responderMetadata = makeAuthMetadata({
+      role: 'responder',
+      userId: parseUserId(RESPONDER_A),
+    });
+
+    // Unauthenticated (no metadata) -> UNAUTHENTICATED
+    await expect(
+      unaryCall(locationClient.findNearestFreeCandidates.bind(locationClient), {
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        targetLat: 28.6139,
+        targetLng: 77.209,
+        radiusMeters: 5_000,
+        limit: 5,
+        maxStalenessSeconds: 30,
+      })
+    ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+    await expect(
+      unaryCall(locationClient.nearbyPlaces.bind(locationClient), {
+        lat: 28.6139,
+        lng: 77.209,
+        radiusMeters: 2_000,
+        includedTypes: ['hospital'],
+        maxResultCount: 5,
+      })
+    ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+    // Invalid role header on NearbyPlaces -> UNAUTHENTICATED
+    const invalidRoleMetadata = new Metadata();
+    invalidRoleMetadata.set(ORBIT_METADATA_KEYS.userId, DISPATCHER_ID);
+    invalidRoleMetadata.set(ORBIT_METADATA_KEYS.userRole, 'viewer');
+    invalidRoleMetadata.set(ORBIT_METADATA_KEYS.jurisdictionId, JURISDICTION_ID);
+    await expect(
+      unaryCall(
+        locationClient.nearbyPlaces.bind(locationClient),
+        {
+          lat: 28.6139,
+          lng: 77.209,
+          radiusMeters: 2_000,
+          includedTypes: ['hospital'],
+          maxResultCount: 5,
+        },
+        invalidRoleMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+    // Responder role denied on operator-only FindNearestFreeCandidates -> PERMISSION_DENIED
+    await expect(
+      unaryCall(
+        locationClient.findNearestFreeCandidates.bind(locationClient),
+        {
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          targetLat: 28.6139,
+          targetLng: 77.209,
+          radiusMeters: 5_000,
+          limit: 5,
+          maxStalenessSeconds: 30,
+        },
+        responderMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.PERMISSION_DENIED });
+
+    // Responder cannot ingest another responder's location -> PERMISSION_DENIED
+    const observedAt = new Date(currentNowMs).toISOString();
+    await expect(
+      unaryCall(
+        locationClient.ingestLocation.bind(locationClient),
+        {
+          responderId: RESPONDER_B,
+          unitId: UNIT_B,
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          lat: 28.6139,
+          lng: 77.209,
+          accuracyMeters: 5,
+          headingDegrees: 0,
+          observedAt,
+          seq: 50,
+        },
+        responderMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.PERMISSION_DENIED });
+
+    // Responder can ingest their own location
+    const ownIngest = await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        lat: 28.6139,
+        lng: 77.209,
+        accuracyMeters: 5,
+        headingDegrees: 0,
+        observedAt,
+        seq: 50,
+      },
+      responderMetadata
+    );
+    expect(ownIngest.accepted).toBe(true);
+  });
+
   it('ComputeRouteEta calls Google Maps Routes API, caches hits, and falls back to haversine when circuit breaker opens', async () => {
+    const authMetadata = makeAuthMetadata();
     fetchMock.mockResolvedValueOnce(
       jsonResponse({
         routes: [
@@ -451,15 +750,19 @@ describe('@orbit/location-service gRPC microservice', () => {
       })
     );
 
-    const first = await unaryCall(locationClient.computeRouteEta.bind(locationClient), {
-      incidentId: INCIDENT_ID,
-      unitId: UNIT_A,
-      originLat: 28.6139,
-      originLng: 77.209,
-      destinationLat: 28.63,
-      destinationLng: 77.22,
-      includePolyline: true,
-    });
+    const first = await unaryCall(
+      locationClient.computeRouteEta.bind(locationClient),
+      {
+        incidentId: INCIDENT_ID,
+        unitId: UNIT_A,
+        originLat: 28.6139,
+        originLng: 77.209,
+        destinationLat: 28.63,
+        destinationLng: 77.22,
+        includePolyline: true,
+      },
+      authMetadata
+    );
 
     expect(first).toEqual({
       durationSeconds: 420,
@@ -477,15 +780,19 @@ describe('@orbit/location-service gRPC microservice', () => {
     expect(headers['X-Goog-FieldMask']).toContain('routes.polyline.encodedPolyline');
 
     // Second call with same incidentId/unitId hits cache without calling fetch
-    const cachedHit = await unaryCall(locationClient.computeRouteEta.bind(locationClient), {
-      incidentId: INCIDENT_ID,
-      unitId: UNIT_A,
-      originLat: 28.6139,
-      originLng: 77.209,
-      destinationLat: 28.63,
-      destinationLng: 77.22,
-      includePolyline: true,
-    });
+    const cachedHit = await unaryCall(
+      locationClient.computeRouteEta.bind(locationClient),
+      {
+        incidentId: INCIDENT_ID,
+        unitId: UNIT_A,
+        originLat: 28.6139,
+        originLng: 77.209,
+        destinationLat: 28.63,
+        destinationLng: 77.22,
+        includePolyline: true,
+      },
+      authMetadata
+    );
 
     expect(cachedHit).toEqual({
       durationSeconds: 420,
@@ -505,45 +812,72 @@ describe('@orbit/location-service gRPC microservice', () => {
       { lat: 28.63, lng: 77.22 }
     );
 
-    const fail1 = await unaryCall(locationClient.computeRouteEta.bind(locationClient), {
-      incidentId: INCIDENT_ID,
-      unitId: UNIT_B,
-      originLat: 28.6139,
-      originLng: 77.209,
-      destinationLat: 28.63,
-      destinationLng: 77.22,
-      includePolyline: false,
-    });
+    const fail1 = await unaryCall(
+      locationClient.computeRouteEta.bind(locationClient),
+      {
+        incidentId: INCIDENT_ID,
+        unitId: UNIT_B,
+        originLat: 28.6139,
+        originLng: 77.209,
+        destinationLat: 28.63,
+        destinationLng: 77.22,
+        includePolyline: false,
+      },
+      authMetadata
+    );
     expect(fail1.approximate).toBe(true);
     expect(fail1.cached).toBe(false);
     expect(fail1.distanceMeters).toBe(expectedFallback.distanceMeters);
 
-    const fail2 = await unaryCall(locationClient.computeRouteEta.bind(locationClient), {
-      incidentId: INCIDENT_ID,
-      unitId: UNIT_B,
-      originLat: 28.6139,
-      originLng: 77.209,
-      destinationLat: 28.63,
-      destinationLng: 77.22,
-      includePolyline: false,
-    });
+    const fail2 = await unaryCall(
+      locationClient.computeRouteEta.bind(locationClient),
+      {
+        incidentId: INCIDENT_ID,
+        unitId: UNIT_B,
+        originLat: 28.6139,
+        originLng: 77.209,
+        destinationLat: 28.63,
+        destinationLng: 77.22,
+        includePolyline: false,
+      },
+      authMetadata
+    );
     expect(fail2.approximate).toBe(true);
     expect(app.googleMapsClient.getCircuitState()).toBe('open');
 
     const callsBeforeOpenFallback = fetchMock.mock.calls.length;
-    const whileOpen = await unaryCall(locationClient.computeRouteEta.bind(locationClient), {
-      incidentId: INCIDENT_ID,
-      unitId: UNIT_B,
-      originLat: 28.6139,
-      originLng: 77.209,
-      destinationLat: 28.63,
-      destinationLng: 77.22,
-      includePolyline: false,
-    });
+    const whileOpen = await unaryCall(
+      locationClient.computeRouteEta.bind(locationClient),
+      {
+        incidentId: INCIDENT_ID,
+        unitId: UNIT_B,
+        originLat: 28.6139,
+        originLng: 77.209,
+        destinationLat: 28.63,
+        destinationLng: 77.22,
+        includePolyline: false,
+      },
+      authMetadata
+    );
     expect(whileOpen.approximate).toBe(true);
     expect(whileOpen.durationSeconds).toBe(expectedFallback.durationSeconds);
     // Open circuit short-circuits upstream HTTP call
     expect(fetchMock).toHaveBeenCalledTimes(callsBeforeOpenFallback);
+
+    // NearbyPlaces maps open circuit breaker to UNAVAILABLE instead of INTERNAL
+    await expect(
+      unaryCall(
+        locationClient.nearbyPlaces.bind(locationClient),
+        {
+          lat: 28.6139,
+          lng: 77.209,
+          radiusMeters: 0,
+          includedTypes: [],
+          maxResultCount: 0,
+        },
+        authMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.UNAVAILABLE });
   });
 
   it('CompositeLocationRepository falls back to PostGIS with fallbackUsed=true when Redis is down', async () => {

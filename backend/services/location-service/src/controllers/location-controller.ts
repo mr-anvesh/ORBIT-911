@@ -12,7 +12,11 @@ import {
 } from '@orbit/contracts';
 import type { locationV1 } from '@orbit/proto';
 import { LocationDutyStatusSchema } from '../models/location-repository.js';
-import type { LocationDomainService } from '../services/location-domain-service.js';
+import {
+  MAX_NEARBY_RADIUS_METERS,
+  MAX_NEARBY_RESULT_COUNT,
+  type LocationDomainService,
+} from '../services/location-domain-service.js';
 
 const IngestLocationProtoSchema = z
   .object({
@@ -126,6 +130,24 @@ const SetResponderDutyProtoSchema = z
     }
   });
 
+const NearbyPlacesProtoSchema = z
+  .object({
+    lat: z.number(),
+    lng: z.number(),
+    radiusMeters: z.number().finite().min(0).max(MAX_NEARBY_RADIUS_METERS),
+    includedTypes: z.array(z.string().trim().min(1)).max(20),
+    maxResultCount: z.number().int().min(0).max(MAX_NEARBY_RESULT_COUNT),
+  })
+  .superRefine((val, ctx) => {
+    const coords = CoordinatesSchema.safeParse({ lat: val.lat, lng: val.lng });
+    if (!coords.success) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Invalid coordinates: lat must be [-90, 90] and lng must be [-180, 180]',
+      });
+    }
+  });
+
 function parseProtoInput<T>(schema: z.ZodType<T>, raw: unknown): T {
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
@@ -224,5 +246,29 @@ export class LocationController {
       status: input.status,
       ...(input.phoneNumber.length > 0 ? { phoneNumber: input.phoneNumber } : {}),
     });
+  }
+
+  public async nearbyPlaces(
+    request: locationV1.NearbyPlacesRequest
+  ): Promise<locationV1.NearbyPlacesResponse> {
+    const input = parseProtoInput(NearbyPlacesProtoSchema, request);
+    const result = await this.domainService.nearbyPlaces({
+      lat: input.lat,
+      lng: input.lng,
+      ...(input.radiusMeters > 0 ? { radiusMeters: input.radiusMeters } : {}),
+      ...(input.includedTypes.length > 0 ? { includedTypes: input.includedTypes } : {}),
+      ...(input.maxResultCount > 0 ? { maxResultCount: input.maxResultCount } : {}),
+    });
+
+    return {
+      places: result.places.map((place) => ({
+        id: place.id,
+        name: place.displayName,
+        address: place.formattedAddress,
+        lat: place.location.lat,
+        lng: place.location.lng,
+        types: [...place.types],
+      })),
+    };
   }
 }

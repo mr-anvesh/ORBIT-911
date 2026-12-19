@@ -1,11 +1,12 @@
-import type {
-  Coordinates,
-  IncidentId,
-  JurisdictionId,
-  ResponderId,
-  SeqNumber,
-  ServiceType,
-  UnitId,
+import {
+  DomainError,
+  type Coordinates,
+  type IncidentId,
+  type JurisdictionId,
+  type ResponderId,
+  type SeqNumber,
+  type ServiceType,
+  type UnitId,
 } from '@orbit/contracts';
 import type { Logger } from '@orbit/observability';
 import type { LocationServiceConfig } from '../config/index.js';
@@ -14,11 +15,16 @@ import type {
   LocationDutyStatus,
   LocationRepository,
 } from '../models/location-repository.js';
+import { CircuitBreakerOpenError } from '../utils/circuit-breaker.js';
 import { estimateApproximateRoute } from '../utils/geo.js';
-import type { GoogleMapsClient } from './google-maps-client.js';
+import type { GoogleMapsClient, NearbyPlace } from './google-maps-client.js';
 
 export const DEFAULT_CANDIDATE_LIMIT = 5;
 export const MAX_CANDIDATE_LIMIT = 100;
+export const DEFAULT_NEARBY_RADIUS_METERS = 5_000;
+export const MAX_NEARBY_RADIUS_METERS = 50_000;
+export const DEFAULT_NEARBY_MAX_RESULT_COUNT = 10;
+export const MAX_NEARBY_RESULT_COUNT = 20;
 
 export interface LocationDomainServiceOptions {
   readonly config: LocationServiceConfig;
@@ -92,6 +98,18 @@ export interface SetResponderDutyOutcome {
   readonly unitId: UnitId;
   readonly status: LocationDutyStatus;
   readonly updatedAt: string;
+}
+
+export interface NearbyPlacesCommand {
+  readonly lat: number;
+  readonly lng: number;
+  readonly radiusMeters?: number;
+  readonly includedTypes?: readonly string[];
+  readonly maxResultCount?: number;
+}
+
+export interface NearbyPlacesOutcome {
+  readonly places: readonly NearbyPlace[];
 }
 
 /**
@@ -263,5 +281,37 @@ export class LocationDomainService {
       status: record.status,
       updatedAt: record.updatedAt.toISOString(),
     };
+  }
+
+  public async nearbyPlaces(command: NearbyPlacesCommand): Promise<NearbyPlacesOutcome> {
+    const radiusMeters =
+      command.radiusMeters !== undefined && command.radiusMeters > 0
+        ? Math.min(command.radiusMeters, MAX_NEARBY_RADIUS_METERS)
+        : DEFAULT_NEARBY_RADIUS_METERS;
+    const maxResultCount =
+      command.maxResultCount !== undefined && command.maxResultCount > 0
+        ? Math.min(command.maxResultCount, MAX_NEARBY_RESULT_COUNT)
+        : DEFAULT_NEARBY_MAX_RESULT_COUNT;
+
+    try {
+      return await this.googleMapsClient.nearbyPlaces({
+        lat: command.lat,
+        lng: command.lng,
+        radiusMeters,
+        maxResultCount,
+        ...(command.includedTypes !== undefined && command.includedTypes.length > 0
+          ? { includedTypes: command.includedTypes }
+          : {}),
+      });
+    } catch (error) {
+      if (error instanceof CircuitBreakerOpenError) {
+        throw new DomainError({
+          code: 'PROVIDER_UNAVAILABLE',
+          message: 'Google Maps Places API circuit breaker is open',
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
 }
