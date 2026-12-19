@@ -65,7 +65,7 @@ export function registerDispatchRoutes(options: RegisterDispatchRoutesOptions): 
             `Caller jurisdiction '${claims.jurisdictionId}' does not match request jurisdiction '${requestedJurisdictionId}'`
           );
         }
-        return controller.triggerDispatch(call.request, ctx.correlationId);
+        return controller.triggerDispatch(call.request, ctx.correlationId, call.metadata);
       }
     ),
     acknowledgeAssignment: wrapUnaryHandler(

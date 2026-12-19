@@ -15,6 +15,7 @@ import {
   credentials,
   locationV1,
   type ChannelCredentials,
+  type Metadata,
   type ServiceError,
 } from '@orbit/proto';
 
@@ -27,6 +28,7 @@ export interface CandidateQuery {
   readonly limit: number;
   readonly maxStalenessSeconds: number;
   readonly correlationId?: string;
+  readonly callerMetadata?: Metadata;
 }
 
 export interface CandidateUnit {
@@ -92,9 +94,11 @@ export class GrpcLocationCandidateFinder implements CandidateFinder {
 
   public async findNearestFreeCandidates(query: CandidateQuery): Promise<CandidateUnit[]> {
     const metadata =
-      query.correlationId !== undefined
-        ? createOrbitMetadata({ correlationId: query.correlationId })
-        : createOrbitMetadata({});
+      query.callerMetadata !== undefined
+        ? query.callerMetadata.clone()
+        : query.correlationId !== undefined
+          ? createOrbitMetadata({ correlationId: query.correlationId })
+          : createOrbitMetadata({});
 
     const request: locationV1.FindCandidatesRequest = {
       jurisdictionId: query.jurisdictionId,

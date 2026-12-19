@@ -16,7 +16,7 @@ import {
   parseResponderId,
   parseUnitId,
 } from '@orbit/contracts';
-import type { dispatchV1 } from '@orbit/proto';
+import type { dispatchV1, Metadata } from '@orbit/proto';
 import type { AssignmentRecord } from '../models/dispatch-repository.js';
 import type { DispatchDomainService } from '../services/dispatch-domain-service.js';
 
@@ -108,7 +108,8 @@ export class DispatchController {
 
   public async triggerDispatch(
     request: dispatchV1.TriggerDispatchRequest,
-    correlationId?: string
+    correlationId?: string,
+    callerMetadata?: Metadata
   ): Promise<dispatchV1.TriggerDispatchResponse> {
     const input = parseProtoInput(TriggerDispatchProtoSchema, request);
     const result = await this.domainService.triggerDispatch({
@@ -118,6 +119,7 @@ export class DispatchController {
       idempotencyKey: parseIdempotencyKey(input.idempotencyKey),
       jurisdictionId: parseJurisdictionId(input.jurisdictionId),
       ...(correlationId !== undefined ? { correlationId } : {}),
+      ...(callerMetadata !== undefined ? { callerMetadata } : {}),
     });
 
     return {

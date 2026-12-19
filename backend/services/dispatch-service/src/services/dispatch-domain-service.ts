@@ -14,6 +14,7 @@ import {
   type ServiceType,
   type UnitId,
 } from '@orbit/contracts';
+import type { Metadata } from '@orbit/proto';
 import type { DispatchServiceConfig } from '../config/index.js';
 import type {
   AssignmentRecord,
@@ -32,6 +33,7 @@ export interface TriggerDispatchInput {
   readonly idempotencyKey: IdempotencyKey;
   readonly jurisdictionId: JurisdictionId;
   readonly correlationId?: string;
+  readonly callerMetadata?: Metadata;
 }
 
 export interface ServiceCoverageResult {
@@ -239,6 +241,7 @@ export class DispatchDomainService {
         limit: this.candidateLimit,
         maxStalenessSeconds: this.config.candidateMaxStalenessSeconds,
         correlationId,
+        ...(input.callerMetadata !== undefined ? { callerMetadata: input.callerMetadata } : {}),
       });
 
       let assignedUnitId: string | null = null;
