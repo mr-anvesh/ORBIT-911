@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
-import { z } from 'zod';
+import type { z } from 'zod';
+import { DispatchEscalationRequestedEventV1Schema } from '@orbit/contracts';
+
+export { DispatchEscalationRequestedEventV1Schema };
+export type DispatchEscalationRequestedEventV1 = z.infer<
+  typeof DispatchEscalationRequestedEventV1Schema
+>;
 
 export const ESCALATION_EVENT_TYPE = 'dispatch.escalation_requested' as const;
 
@@ -14,29 +20,6 @@ export type EscalationReason = (typeof ESCALATION_REASONS)[number];
 
 export const ESCALATION_TARGET_ATTEMPT_STATUSES = ['no_response', 'failed'] as const;
 export type EscalationTargetAttemptStatus = (typeof ESCALATION_TARGET_ATTEMPT_STATUSES)[number];
-
-export const EscalationEventPayloadSchema = z.object({
-  eventId: z.uuid(),
-  eventType: z.literal(ESCALATION_EVENT_TYPE),
-  schemaVersion: z.literal(1),
-  occurredAt: z.iso.datetime(),
-  correlationId: z.string().min(1),
-  jurisdictionId: z.string().min(1),
-  incidentId: z.string().min(1),
-  assignmentId: z.string().min(1),
-  attemptId: z.string().min(1),
-  responderId: z.string().min(1),
-  serviceType: z.string().min(1),
-  attemptStatus: z.string().min(1),
-  nextAttemptStatus: z.enum(ESCALATION_TARGET_ATTEMPT_STATUSES),
-  escalationReason: z.enum(ESCALATION_REASONS),
-  attemptCount: z.number().int().positive(),
-  maxAssignmentAttempts: z.number().int().positive(),
-  supervisorAttentionRequired: z.boolean(),
-  releaseAssignment: z.boolean(),
-});
-
-export type EscalationEventPayload = z.infer<typeof EscalationEventPayloadSchema>;
 
 /**
  * Derives a deterministic UUID for an escalation transition so retries produce identical event IDs.
@@ -57,12 +40,14 @@ export function buildEscalationEventId(
 
 export interface BuildEscalationEventInput {
   readonly occurredAt: Date;
+  readonly deadlineAt: Date;
   readonly correlationId: string;
   readonly jurisdictionId: string;
   readonly incidentId: string;
   readonly assignmentId: string;
   readonly attemptId: string;
   readonly responderId: string;
+  readonly unitId: string;
   readonly serviceType: string;
   readonly attemptStatus: string;
   readonly nextAttemptStatus: EscalationTargetAttemptStatus;
@@ -73,28 +58,35 @@ export interface BuildEscalationEventInput {
 }
 
 /**
- * Builds and validates a dispatch escalation event payload for the emergency-escalation queue.
+ * Builds and validates a DispatchEscalationRequestedEventV1 domain event for the emergency-escalation queue.
  */
-export function buildEscalationEvent(input: BuildEscalationEventInput): EscalationEventPayload {
-  return EscalationEventPayloadSchema.parse({
+export function buildEscalationEvent(
+  input: BuildEscalationEventInput
+): DispatchEscalationRequestedEventV1 {
+  const occurredAtIso = input.occurredAt.toISOString();
+  return DispatchEscalationRequestedEventV1Schema.parse({
     eventId: buildEscalationEventId(input.attemptId, input.nextAttemptStatus),
-    eventType: ESCALATION_EVENT_TYPE,
     schemaVersion: 1,
-    occurredAt: input.occurredAt.toISOString(),
+    occurredAt: occurredAtIso,
     correlationId: input.correlationId,
     jurisdictionId: input.jurisdictionId,
-    incidentId: input.incidentId,
-    assignmentId: input.assignmentId,
-    attemptId: input.attemptId,
-    responderId: input.responderId,
-    serviceType: input.serviceType,
-    attemptStatus: input.attemptStatus,
-    nextAttemptStatus: input.nextAttemptStatus,
-    escalationReason: input.escalationReason,
-    attemptCount: input.attemptCount,
-    maxAssignmentAttempts: input.maxAssignmentAttempts,
-    supervisorAttentionRequired: input.attemptCount >= input.maxAssignmentAttempts,
-    releaseAssignment: input.releaseAssignment,
+    eventType: ESCALATION_EVENT_TYPE,
+    payload: {
+      incidentId: input.incidentId,
+      assignmentId: input.assignmentId,
+      attemptId: input.attemptId,
+      responderId: input.responderId,
+      unitId: input.unitId,
+      serviceType: input.serviceType,
+      attemptCount: input.attemptCount,
+      reason: input.escalationReason,
+      previousAttemptStatus: input.attemptStatus,
+      nextAttemptStatus: input.nextAttemptStatus,
+      assignmentReleased: input.releaseAssignment,
+      supervisorAttentionRequired: input.attemptCount >= input.maxAssignmentAttempts,
+      deadlineAt: input.deadlineAt.toISOString(),
+      escalatedAt: occurredAtIso,
+    },
   });
 }
 

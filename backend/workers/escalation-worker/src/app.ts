@@ -123,10 +123,10 @@ export function createEscalationWorker(options: EscalationWorkerOptions): Escala
 export { loadEscalationWorkerConfig, type EscalationWorkerConfig } from './config/index.js';
 export {
   SqsEscalationPublisher,
+  type BatchEventPublisher,
   type EscalationPublisher,
   type PublishEscalationResult,
   type SqsEscalationPublisherOptions,
-  type SqsMessageSender,
 } from './consumers/escalation-publisher.js';
 export type {
   AttemptReconciler,
@@ -134,9 +134,11 @@ export type {
   ReconcileResult,
 } from './consumers/escalation-reconciler.js';
 export {
+  ATTEMPT_STATUS_SELECT,
   ESCALATION_ACTOR_ID,
   ESCALATION_ACTOR_ROLE,
   ESCALATION_AUDIT_ACTION,
+  EXPIRED_ATTEMPT_INCLUDE,
   INACTIVE_ASSIGNMENT_STATUSES,
   InMemoryEscalationRepository,
   PrismaEscalationRepository,
@@ -145,6 +147,7 @@ export {
   type EscalateAttemptAtomicResult,
   type EscalateAttemptSkipReason,
   type EscalationPrismaAttemptRow,
+  type EscalationPrismaAttemptStatusRow,
   type EscalationPrismaClient,
   type EscalationPrismaTx,
   type EscalationRepository,
@@ -161,15 +164,15 @@ export {
   type EscalationServiceOptions,
 } from './services/escalation-service.js';
 export {
+  DispatchEscalationRequestedEventV1Schema,
   ESCALATION_EVENT_TYPE,
   ESCALATION_REASONS,
   ESCALATION_TARGET_ATTEMPT_STATUSES,
-  EscalationEventPayloadSchema,
   buildEscalationEvent,
   buildEscalationEventId,
   isGracePeriodElapsed,
   type BuildEscalationEventInput,
-  type EscalationEventPayload,
+  type DispatchEscalationRequestedEventV1,
   type EscalationReason,
   type EscalationTargetAttemptStatus,
 } from './utils/escalation-event.js';

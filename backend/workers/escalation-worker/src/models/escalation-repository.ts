@@ -37,6 +37,7 @@ export interface ExpiredDispatchAttempt {
   readonly assignmentId: string;
   readonly incidentId: string;
   readonly responderId: string;
+  readonly unitId: string;
   readonly jurisdictionId: string;
   readonly correlationId: string;
   readonly serviceType: string;
@@ -80,29 +81,49 @@ export interface EscalationRepository {
   escalateAttemptAtomic(input: EscalateAttemptAtomicInput): Promise<EscalateAttemptAtomicResult>;
 }
 
-export interface EscalationPrismaAttemptRow {
-  readonly id: string;
-  readonly assignmentId: string;
-  readonly provider: string;
-  readonly providerCallId: string | null;
+export const EXPIRED_ATTEMPT_INCLUDE = {
+  assignment: {
+    include: {
+      incident: {
+        select: {
+          id: true,
+          jurisdictionId: true,
+          correlationId: true,
+        },
+      },
+      responder: {
+        select: {
+          unitId: true,
+        },
+      },
+      _count: {
+        select: {
+          attempts: true,
+        },
+      },
+    },
+  },
+} as const;
+
+export const ATTEMPT_STATUS_SELECT = {
+  status: true,
+  assignment: {
+    select: {
+      status: true,
+      releasedAt: true,
+    },
+  },
+} as const;
+
+export type EscalationPrismaAttemptRow = Prisma.DispatchAttemptGetPayload<{
+  include: typeof EXPIRED_ATTEMPT_INCLUDE;
+}>;
+
+export interface EscalationPrismaAttemptStatusRow {
   readonly status: string;
-  readonly deadlineAt: Date;
-  readonly updatedAt: Date;
   readonly assignment: {
-    readonly id: string;
-    readonly incidentId: string;
-    readonly responderId: string;
-    readonly serviceType: string;
     readonly status: string;
     readonly releasedAt: Date | null;
-    readonly incident: {
-      readonly id: string;
-      readonly jurisdictionId: string;
-      readonly correlationId: string | null;
-    };
-    readonly _count: {
-      readonly attempts: number;
-    };
   };
 }
 
@@ -111,14 +132,8 @@ export interface EscalationPrismaTx extends OutboxTransactionClient {
     updateMany(args: Prisma.DispatchAttemptUpdateManyArgs): Promise<Prisma.BatchPayload>;
     findUnique(args: {
       where: { id: string };
-      select: {
-        status: true;
-        assignment: { select: { status: true; releasedAt: true } };
-      };
-    }): Promise<{
-      status: string;
-      assignment: { status: string; releasedAt: Date | null };
-    } | null>;
+      select: typeof ATTEMPT_STATUS_SELECT;
+    }): Promise<EscalationPrismaAttemptStatusRow | null>;
   };
   readonly dispatchAssignment: {
     updateMany(args: Prisma.DispatchAssignmentUpdateManyArgs): Promise<Prisma.BatchPayload>;
@@ -130,7 +145,12 @@ export interface EscalationPrismaTx extends OutboxTransactionClient {
 
 export interface EscalationPrismaClient extends TransactionalClient<EscalationPrismaTx> {
   readonly dispatchAttempt: {
-    findMany(args: Prisma.DispatchAttemptFindManyArgs): Promise<EscalationPrismaAttemptRow[]>;
+    findMany(args: {
+      where: Prisma.DispatchAttemptWhereInput;
+      orderBy: Prisma.DispatchAttemptOrderByWithRelationInput;
+      take: number;
+      include: typeof EXPIRED_ATTEMPT_INCLUDE;
+    }): Promise<EscalationPrismaAttemptRow[]>;
   };
 }
 
@@ -188,24 +208,7 @@ export class PrismaEscalationRepository implements EscalationRepository {
       },
       orderBy: { deadlineAt: 'asc' },
       take: limit,
-      include: {
-        assignment: {
-          include: {
-            incident: {
-              select: {
-                id: true,
-                jurisdictionId: true,
-                correlationId: true,
-              },
-            },
-            _count: {
-              select: {
-                attempts: true,
-              },
-            },
-          },
-        },
-      },
+      include: EXPIRED_ATTEMPT_INCLUDE,
     });
 
     const result: ExpiredDispatchAttempt[] = [];
@@ -218,6 +221,7 @@ export class PrismaEscalationRepository implements EscalationRepository {
         assignmentId: row.assignment.id,
         incidentId: row.assignment.incident.id,
         responderId: row.assignment.responderId,
+        unitId: row.assignment.responder.unitId,
         jurisdictionId: row.assignment.incident.jurisdictionId,
         correlationId: row.assignment.incident.correlationId ?? row.assignment.incident.id,
         serviceType: row.assignment.serviceType,
@@ -262,15 +266,7 @@ export class PrismaEscalationRepository implements EscalationRepository {
           if (attemptUpdate.count === 0) {
             const existing = await tx.dispatchAttempt.findUnique({
               where: { id: input.attemptId },
-              select: {
-                status: true,
-                assignment: {
-                  select: {
-                    status: true,
-                    releasedAt: true,
-                  },
-                },
-              },
+              select: ATTEMPT_STATUS_SELECT,
             });
             throw new EscalationSkippedError(classifySkipReason(existing));
           }
@@ -339,6 +335,7 @@ export interface InMemoryAssignmentRecord {
   readonly id: string;
   readonly incidentId: string;
   readonly responderId: string;
+  readonly unitId: string;
   readonly jurisdictionId: string;
   readonly correlationId: string;
   readonly serviceType: string;
@@ -433,6 +430,7 @@ export class InMemoryEscalationRepository implements EscalationRepository {
         assignmentId: assignment.id,
         incidentId: assignment.incidentId,
         responderId: assignment.responderId,
+        unitId: assignment.unitId,
         jurisdictionId: assignment.jurisdictionId,
         correlationId: assignment.correlationId,
         serviceType: assignment.serviceType,
