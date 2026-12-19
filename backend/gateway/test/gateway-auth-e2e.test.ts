@@ -82,8 +82,6 @@ describe('@orbit/gateway <-> @orbit/auth-service live gRPC E2E', () => {
     const authConfig = loadAuthServiceConfig({
       NODE_ENV: 'test',
       BCRYPT_ROUNDS: '12',
-      JWT_ISSUER: 'orbit-auth-e2e',
-      JWT_AUDIENCE: 'orbit-gateway-e2e',
     });
 
     authApp = await createAuthGrpcApp({
@@ -97,8 +95,6 @@ describe('@orbit/gateway <-> @orbit/auth-service live gRPC E2E', () => {
       NODE_ENV: 'test',
       CORS_ALLOWED_ORIGINS: ALLOWED_ORIGIN,
       AUTH_SERVICE_ADDR: `127.0.0.1:${boundPort}`,
-      JWT_ISSUER: 'orbit-auth-e2e',
-      JWT_AUDIENCE: 'orbit-gateway-e2e',
       GRPC_DEFAULT_DEADLINE_MS: '2500',
     });
 
@@ -149,6 +145,9 @@ describe('@orbit/gateway <-> @orbit/auth-service live gRPC E2E', () => {
     const loginCookies = getSetCookies(loginRes);
     const jwtCookie = extractCookiePair(loginCookies, 'orbit_admin_jwt');
     const refreshCookie = extractCookiePair(loginCookies, 'orbit_admin_refresh');
+    const refreshCookieHeader =
+      loginCookies.find((entry) => entry.startsWith('orbit_admin_refresh=')) ?? '';
+    expect(refreshCookieHeader).toMatch(/;\s*Path=\/v1\/auth\/admin(?:;|$)/);
 
     const sessionRes = await request(gatewayApp)
       .get('/v1/auth/admin/session')

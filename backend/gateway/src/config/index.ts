@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DEFAULT_JWT_AUDIENCE, DEFAULT_JWT_ISSUER } from '@orbit/contracts';
 
 function normalizeHttpOrigin(rawOrigin: string): string | undefined {
   const trimmed = rawOrigin.trim();
@@ -58,8 +59,8 @@ const GatewayEnvSchema = z.object({
   INCIDENT_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50053'),
   DISPATCH_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50054'),
   LOCATION_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50055'),
-  JWT_ISSUER: z.string().trim().min(1).default('https://auth.orbit.local'),
-  JWT_AUDIENCE: z.string().trim().min(1).default('orbit-gateway'),
+  JWT_ISSUER: z.string().trim().min(1).default(DEFAULT_JWT_ISSUER),
+  JWT_AUDIENCE: z.string().trim().min(1).default(DEFAULT_JWT_AUDIENCE),
   GRPC_DEFAULT_DEADLINE_MS: z.coerce.number().int().positive().default(1500),
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),

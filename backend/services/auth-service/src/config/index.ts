@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DEFAULT_JWT_AUDIENCE, DEFAULT_JWT_ISSUER } from '@orbit/contracts';
 
 const optionalNonEmptyString = z.preprocess(
   (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
@@ -11,8 +12,8 @@ const AuthServiceEnvSchema = z
     GRPC_PORT: z.coerce.number().int().min(0).max(65535).default(50051),
     DATABASE_URL: optionalNonEmptyString,
     BCRYPT_ROUNDS: z.coerce.number().int().min(12).max(31).default(12),
-    JWT_ISSUER: z.string().trim().min(1).default('orbit-auth'),
-    JWT_AUDIENCE: z.string().trim().min(1).default('orbit-api'),
+    JWT_ISSUER: z.string().trim().min(1).default(DEFAULT_JWT_ISSUER),
+    JWT_AUDIENCE: z.string().trim().min(1).default(DEFAULT_JWT_AUDIENCE),
     ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(900),
     REFRESH_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(604800),
     TRACKING_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(86400),

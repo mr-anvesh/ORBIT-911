@@ -365,7 +365,7 @@ describe('@orbit/gateway integration', () => {
 
     expect(refreshCookieHeader).toContain('HttpOnly');
     expect(refreshCookieHeader).toContain('SameSite=Strict');
-    expect(refreshCookieHeader).toContain('Path=/v1/auth/admin/refresh');
+    expect(refreshCookieHeader).toMatch(/;\s*Path=\/v1\/auth\/admin(?:;|$)/);
     expect(refreshCookieHeader).toContain('Max-Age=604800');
 
     const jwtCookiePair = extractCookiePair(setCookies, 'orbit_admin_jwt');

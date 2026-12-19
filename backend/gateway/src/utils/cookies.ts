@@ -2,7 +2,7 @@ import type { CookieOptions } from 'express';
 
 export const ADMIN_JWT_COOKIE_NAME = 'orbit_admin_jwt' as const;
 export const ADMIN_REFRESH_COOKIE_NAME = 'orbit_admin_refresh' as const;
-export const ADMIN_REFRESH_COOKIE_PATH = '/v1/auth/admin/refresh' as const;
+export const ADMIN_REFRESH_COOKIE_PATH = '/v1/auth/admin' as const;
 
 export const DEFAULT_ADMIN_JWT_MAX_AGE_MS = 900 * 1000;
 export const DEFAULT_ADMIN_REFRESH_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;

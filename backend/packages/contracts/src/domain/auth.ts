@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { IncidentIdSchema, JurisdictionIdSchema, UserIdSchema } from '../primitives.js';
 
+export const DEFAULT_JWT_ISSUER = 'orbit-auth' as const;
+export const DEFAULT_JWT_AUDIENCE = 'orbit-api' as const;
+
 export const USER_ROLES = ['admin', 'dispatcher', 'supervisor', 'responder'] as const;
 export type UserRole = (typeof USER_ROLES)[number];
 export const UserRoleSchema = z.enum(USER_ROLES);
