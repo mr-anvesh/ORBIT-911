@@ -11,6 +11,7 @@ locals {
     "dispatch-service",
     "location-service",
     "outbox-relay",
+    "notification-worker",
     "enrichment-worker",
     "telephony-worker",
     "escalation-worker",

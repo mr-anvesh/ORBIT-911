@@ -31,6 +31,7 @@ COPY backend/services/realtime-gateway/package.json ./backend/services/realtime-
 COPY backend/workers/enrichment-worker/package.json ./backend/workers/enrichment-worker/package.json
 COPY backend/workers/escalation-worker/package.json ./backend/workers/escalation-worker/package.json
 COPY backend/workers/location-sink-worker/package.json ./backend/workers/location-sink-worker/package.json
+COPY backend/workers/notification-worker/package.json ./backend/workers/notification-worker/package.json
 COPY backend/workers/outbox-relay/package.json ./backend/workers/outbox-relay/package.json
 COPY backend/workers/telephony-worker/package.json ./backend/workers/telephony-worker/package.json
 

@@ -409,9 +409,6 @@ importers:
 
   backend/workers/escalation-worker:
     dependencies:
-      '@aws-sdk/client-sqs':
-        specifier: ^3.782.0
-        version: 3.1193.0
       '@orbit/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -440,6 +437,28 @@ importers:
       '@orbit/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@orbit/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
+      '@orbit/redis':
+        specifier: workspace:*
+        version: link:../../packages/redis
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.3
+        version: 22.20.8
+
+  backend/workers/notification-worker:
+    dependencies:
+      '@orbit/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@orbit/messaging':
+        specifier: workspace:*
+        version: link:../../packages/messaging
       '@orbit/observability':
         specifier: workspace:*
         version: link:../../packages/observability
