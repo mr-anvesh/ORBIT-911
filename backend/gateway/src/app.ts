@@ -50,6 +50,14 @@ export function createGatewayApp(options: CreateGatewayAppOptions): Express {
   const gatewayService = new GatewayService({
     clients: options.clients,
     ...(options.redis !== undefined ? { redis: options.redis } : {}),
+    ...(options.config.trackingTokenSecret !== undefined
+      ? { trackingTokenSecret: options.config.trackingTokenSecret }
+      : {}),
+    ...(options.config.defaultJurisdictionId !== undefined
+      ? { defaultJurisdictionId: options.config.defaultJurisdictionId }
+      : {}),
+    jwtIssuer: options.config.jwtIssuer,
+    jwtAudience: options.config.jwtAudience,
   });
 
   const verifier =
@@ -63,7 +71,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): Express {
   const requireCookieAuth = createCookieJwtMiddleware({ verifier });
   const healthController = createHealthController(gatewayService, metrics);
   const authController = createAuthController(gatewayService, options.config);
-  const domainController = createDomainController(gatewayService, options.config);
+  const domainController = createDomainController(gatewayService, options.config, verifier);
 
   const app = express();
   app.disable('x-powered-by');

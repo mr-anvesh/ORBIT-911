@@ -32,5 +32,12 @@ export function createResponderRoutes(deps: ResponderRoutesDeps): Router {
     deps.controller.setResponderDuty
   );
 
+  router.get(
+    '/me/assignment',
+    deps.requireCookieAuth,
+    requireResponder,
+    deps.controller.getActiveAssignment
+  );
+
   return router;
 }

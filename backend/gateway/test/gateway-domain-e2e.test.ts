@@ -1,3 +1,4 @@
+import { SignJWT } from 'jose';
 import request from 'supertest';
 import { Writable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -11,9 +12,11 @@ import {
 } from '@orbit/auth-service';
 import {
   DomainError,
+  parseAssignmentId,
   parseCorrelationId,
   parseIncidentId,
   parseJurisdictionId,
+  parseResponderId,
   parseUserId,
 } from '@orbit/contracts';
 import { createLogger } from '@orbit/observability';
@@ -43,6 +46,9 @@ import { loadGatewayConfig } from '../src/config/index.js';
 import { createGatewayGrpcClients, type GatewayGrpcClients } from '../src/services/grpc-clients.js';
 
 const USER_ID = parseUserId('11111111-1111-4111-8111-111111111111');
+const RESPONDER_ID = parseResponderId('77777777-7777-4777-8777-777777777777');
+const ASSIGNMENT_RELEASED_ID = parseAssignmentId('88888888-8888-4888-8888-888888888888');
+const ASSIGNMENT_ACTIVE_ID = parseAssignmentId('99999999-9999-4999-8999-999999999999');
 const JURISDICTION_ID = parseJurisdictionId('22222222-2222-4222-8222-222222222222');
 const APPROVED_INCIDENT_ID = parseIncidentId('33333333-3333-4333-8333-333333333333');
 const REJECT_INCIDENT_ID = parseIncidentId('44444444-4444-4444-8444-444444444444');
@@ -158,6 +164,8 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
     userId: string;
     jurisdictionId: string;
   }> = [];
+  let activeAssignmentResponse: dispatchV1.GetActiveAssignmentResponse = { hasActive: false };
+  const activeAssignmentCalls: Array<{ responderId: string; unitId: string }> = [];
 
   const responderDuty = new Map<string, { status: string; serviceType: string }>();
   const responderSeq = new Map<string, number>();
@@ -229,8 +237,29 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
         id: DISPATCHED_INCIDENT_ID,
         status: 'dispatched',
         version: 3,
+        adminNotes: 'Internal sensitive dispatch note',
         createdAt: new Date('2026-12-20T00:01:00.000Z'),
         updatedAt: new Date('2026-12-20T00:01:00.000Z'),
+        assignments: [
+          {
+            id: ASSIGNMENT_RELEASED_ID,
+            responderId: RESPONDER_ID,
+            unitId: 'FIRE-RELEASED',
+            serviceType: 'fire',
+            status: 'cancelled',
+            createdAt: new Date('2026-12-20T00:01:10.000Z'),
+            releasedAt: new Date('2026-12-20T00:01:20.000Z'),
+          },
+          {
+            id: ASSIGNMENT_ACTIVE_ID,
+            responderId: RESPONDER_ID,
+            unitId: 'FIRE-ACTIVE-02',
+            serviceType: 'fire',
+            status: 'en_route',
+            createdAt: new Date('2026-12-20T00:01:30.000Z'),
+            releasedAt: null,
+          },
+        ],
       }),
     ]);
     incidentApp = createIncidentGrpcApp({
@@ -284,7 +313,11 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
       getActiveAssignment(call, callback) {
         try {
           requireGrpcClaims(call.metadata);
-          callback(null, { hasActive: false });
+          activeAssignmentCalls.push({
+            responderId: call.request.responderId,
+            unitId: call.request.unitId,
+          });
+          callback(null, activeAssignmentResponse);
         } catch (error) {
           callback(toGrpcError(error), null);
         }
@@ -395,6 +428,8 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
       LOCATION_SERVICE_ADDR: `127.0.0.1:${locationPort}`,
       GRPC_DEFAULT_DEADLINE_MS: '2500',
       VAPI_WEBHOOK_SECRET: VAPI_SECRET,
+      TRACKING_TOKEN_SECRET: TRACKING_SECRET,
+      DEFAULT_JURISDICTION_ID: JURISDICTION_ID,
     });
 
     grpcClients = createGatewayGrpcClients(gatewayConfig, { connectPhase2Services: true });
@@ -693,5 +728,268 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
         maxResultCount: 5,
       },
     });
+  });
+
+  it('submits manual intake with CSRF protection and deduplicates retries on correlationId + transcript', async () => {
+    const badOrigin = await request(gatewayApp)
+      .post('/v1/intake/manual')
+      .set('Origin', 'https://evil.example.com')
+      .send({ transcript: 'Smoke in stairwell' });
+    expect(badOrigin.status).toBe(403);
+
+    const emptyTranscript = await request(gatewayApp)
+      .post('/v1/intake/manual')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send({ transcript: '   ' });
+    expect(emptyTranscript.status).toBe(400);
+
+    const manualPayload = {
+      transcript: 'Manual report: smoke detected on floor 4.',
+      callerPhone: '+14155550177',
+      callerLocation: { lat: 37.775, lng: -122.418, address: '400 Market St' },
+      correlationId: 'manual-corr-e2e-001',
+      jurisdictionId: JURISDICTION_ID,
+    };
+
+    const firstRes = await request(gatewayApp)
+      .post('/v1/intake/manual')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send(manualPayload);
+    expect(firstRes.status).toBe(202);
+    expect(firstRes.body.deduplicated).toBe(false);
+    expect(firstRes.body.status).toBe('new');
+    expect(typeof firstRes.body.incidentId).toBe('string');
+    expect(typeof firstRes.body.trackingToken).toBe('string');
+
+    const retryRes = await request(gatewayApp)
+      .post('/v1/intake/manual')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send(manualPayload);
+    expect(retryRes.status).toBe(202);
+    expect(retryRes.body.deduplicated).toBe(true);
+    expect(retryRes.body.incidentId).toBe(firstRes.body.incidentId);
+  });
+
+  it('returns active responder assignment snapshot or null and rejects unauthenticated requests', async () => {
+    const unauthRes = await request(gatewayApp).get('/v1/responders/me/assignment');
+    expect(unauthRes.status).toBe(401);
+
+    activeAssignmentResponse = { hasActive: false };
+    const emptyRes = await request(gatewayApp)
+      .get('/v1/responders/me/assignment')
+      .set('Cookie', adminCookie);
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.body).toEqual({ assignment: null });
+
+    activeAssignmentResponse = {
+      hasActive: true,
+      assignment: {
+        assignmentId: ASSIGNMENT_ACTIVE_ID,
+        incidentId: DISPATCHED_INCIDENT_ID,
+        responderId: USER_ID,
+        unitId: 'FIRE-ACTIVE-02',
+        serviceType: 'fire',
+        status: 'en_route',
+        createdAt: '2026-12-20T00:01:30.000Z',
+        releasedAt: '',
+        incidentLat: 37.7749,
+        incidentLng: -122.4194,
+        incidentAddress: '1 Market St, San Francisco, CA',
+        incidentSummary: 'Active structure fire',
+        aiSeverity: 'high',
+      },
+    };
+
+    const activeRes = await request(gatewayApp)
+      .get('/v1/responders/me/assignment')
+      .set('Cookie', adminCookie)
+      .set('x-unit-id', 'FIRE-ACTIVE-02');
+    expect(activeRes.status).toBe(200);
+    expect(activeRes.body).toEqual({
+      assignment: {
+        assignmentId: ASSIGNMENT_ACTIVE_ID,
+        incidentId: DISPATCHED_INCIDENT_ID,
+        unitId: 'FIRE-ACTIVE-02',
+        serviceType: 'fire',
+        status: 'en_route',
+        callerLocation: {
+          lat: 37.7749,
+          lng: -122.4194,
+          address: '1 Market St, San Francisco, CA',
+        },
+        incidentSummary: 'Active structure fire',
+        aiSeverity: 'high',
+        createdAt: '2026-12-20T00:01:30.000Z',
+      },
+    });
+    expect(activeAssignmentCalls.at(-1)).toEqual({
+      responderId: USER_ID,
+      unitId: 'FIRE-ACTIVE-02',
+    });
+
+    activeAssignmentResponse = {
+      hasActive: true,
+      assignment: {
+        assignmentId: ASSIGNMENT_ACTIVE_ID,
+        incidentId: DISPATCHED_INCIDENT_ID,
+        responderId: USER_ID,
+        unitId: 'FIRE-ACTIVE-02',
+        serviceType: 'fire',
+        status: 'reserved',
+        createdAt: '2026-12-20T00:01:30.000Z',
+        releasedAt: '',
+        incidentLat: 0,
+        incidentLng: 0,
+        incidentAddress: '',
+        incidentSummary: '',
+        aiSeverity: '',
+      },
+    };
+
+    const noLocationRes = await request(gatewayApp)
+      .get('/v1/responders/me/assignment')
+      .set('Cookie', adminCookie);
+    expect(noLocationRes.status).toBe(200);
+    expect(noLocationRes.body.assignment.callerLocation).toBeNull();
+    expect(noLocationRes.body.assignment.incidentSummary).toBeNull();
+    expect(noLocationRes.body.assignment.aiSeverity).toBeNull();
+  });
+
+  it('serves redacted tracking snapshots via HS256 token, RS256 token, and admin cookie with strict auth checks', async () => {
+    const hsSecretKey = new TextEncoder().encode(TRACKING_SECRET);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const hsToken = await new SignJWT({
+      incidentId: DISPATCHED_INCIDENT_ID,
+      jurisdictionId: JURISDICTION_ID,
+      scope: 'tracking',
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject(`tracking:${DISPATCHED_INCIDENT_ID}`)
+      .setIssuer('orbit-auth')
+      .setAudience('orbit-api')
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(hsSecretKey);
+
+    const wrongIncidentHsToken = await new SignJWT({
+      incidentId: REJECT_INCIDENT_ID,
+      jurisdictionId: JURISDICTION_ID,
+      scope: 'tracking',
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject(`tracking:${REJECT_INCIDENT_ID}`)
+      .setIssuer('orbit-auth')
+      .setAudience('orbit-api')
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(hsSecretKey);
+
+    const expiredHsToken = await new SignJWT({
+      incidentId: DISPATCHED_INCIDENT_ID,
+      jurisdictionId: JURISDICTION_ID,
+      scope: 'tracking',
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject(`tracking:${DISPATCHED_INCIDENT_ID}`)
+      .setIssuer('orbit-auth')
+      .setAudience('orbit-api')
+      .setIssuedAt(nowSec - 120)
+      .setExpirationTime(nowSec - 60)
+      .sign(hsSecretKey);
+
+    const assertRedactedSnapshot = (body: Record<string, unknown>) => {
+      expect(body).toEqual({
+        incidentId: DISPATCHED_INCIDENT_ID,
+        status: 'resolved',
+        callerLocation: {
+          lat: 37.7749,
+          lng: -122.4194,
+          address: '1 Market St, San Francisco, CA',
+        },
+        aiClassification: 'fire',
+        aiSeverity: 'high',
+        aiSummary: 'Active structure fire',
+        etaSeconds: null,
+        unitLocation: null,
+        assignedUnitId: 'FIRE-ACTIVE-02',
+        polyline: null,
+        updatedAt: expect.any(String),
+      });
+      expect(body).not.toHaveProperty('transcript');
+      expect(body).not.toHaveProperty('callerPhone');
+      expect(body).not.toHaveProperty('adminNotes');
+    };
+
+    // HS256 token via query param, x-tracking-token header, and Authorization Bearer
+    const hsQueryRes = await request(gatewayApp).get(
+      `/v1/tracking/${DISPATCHED_INCIDENT_ID}?token=${encodeURIComponent(hsToken)}`
+    );
+    expect(hsQueryRes.status).toBe(200);
+    assertRedactedSnapshot(hsQueryRes.body);
+
+    const hsHeaderRes = await request(gatewayApp)
+      .get(`/v1/tracking/${DISPATCHED_INCIDENT_ID}`)
+      .set('x-tracking-token', hsToken);
+    expect(hsHeaderRes.status).toBe(200);
+    assertRedactedSnapshot(hsHeaderRes.body);
+
+    const hsBearerRes = await request(gatewayApp)
+      .get(`/v1/tracking/${DISPATCHED_INCIDENT_ID}`)
+      .set('Authorization', `Bearer ${hsToken}`);
+    expect(hsBearerRes.status).toBe(200);
+    assertRedactedSnapshot(hsBearerRes.body);
+
+    // RS256 token issued by auth-service
+    const issueRes = await request(gatewayApp)
+      .post(`/v1/auth/tracking/${DISPATCHED_INCIDENT_ID}`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ ttlSeconds: 600 });
+    expect(issueRes.status).toBe(200);
+    const rsToken: string = issueRes.body.trackingToken;
+
+    const rsRes = await request(gatewayApp).get(
+      `/v1/tracking/${DISPATCHED_INCIDENT_ID}?token=${encodeURIComponent(rsToken)}`
+    );
+    expect(rsRes.status).toBe(200);
+    assertRedactedSnapshot(rsRes.body);
+
+    // Wrong incidentId -> 403 for both HS256 and RS256
+    const wrongHsRes = await request(gatewayApp).get(
+      `/v1/tracking/${DISPATCHED_INCIDENT_ID}?token=${encodeURIComponent(wrongIncidentHsToken)}`
+    );
+    expect(wrongHsRes.status).toBe(403);
+    expect(wrongHsRes.body.error.code).toBe('FORBIDDEN');
+
+    const wrongRsRes = await request(gatewayApp).get(
+      `/v1/tracking/${REJECT_INCIDENT_ID}?token=${encodeURIComponent(rsToken)}`
+    );
+    expect(wrongRsRes.status).toBe(403);
+    expect(wrongRsRes.body.error.code).toBe('FORBIDDEN');
+
+    // Missing / bad / expired tokens -> 401
+    const missingAuthRes = await request(gatewayApp).get(`/v1/tracking/${DISPATCHED_INCIDENT_ID}`);
+    expect(missingAuthRes.status).toBe(401);
+    expect(missingAuthRes.body.error.code).toBe('UNAUTHORIZED');
+
+    const badTokenRes = await request(gatewayApp).get(
+      `/v1/tracking/${DISPATCHED_INCIDENT_ID}?token=not-a-valid-jwt`
+    );
+    expect(badTokenRes.status).toBe(401);
+    expect(badTokenRes.body.error.code).toBe('UNAUTHORIZED');
+
+    const expiredRes = await request(gatewayApp).get(
+      `/v1/tracking/${DISPATCHED_INCIDENT_ID}?token=${encodeURIComponent(expiredHsToken)}`
+    );
+    expect(expiredRes.status).toBe(401);
+    expect(expiredRes.body.error.code).toBe('UNAUTHORIZED');
+
+    // Admin cookie fallback -> 200
+    const cookieRes = await request(gatewayApp)
+      .get(`/v1/tracking/${DISPATCHED_INCIDENT_ID}`)
+      .set('Cookie', adminCookie);
+    expect(cookieRes.status).toBe(200);
+    assertRedactedSnapshot(cookieRes.body);
   });
 });

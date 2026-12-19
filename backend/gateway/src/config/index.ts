@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { DEFAULT_JWT_AUDIENCE, DEFAULT_JWT_ISSUER } from '@orbit/contracts';
+import {
+  DEFAULT_JWT_AUDIENCE,
+  DEFAULT_JWT_ISSUER,
+  JurisdictionIdSchema,
+  type JurisdictionId,
+} from '@orbit/contracts';
 
 function normalizeHttpOrigin(rawOrigin: string): string | undefined {
   const trimmed = rawOrigin.trim();
@@ -49,6 +54,16 @@ const OptionalNonEmptyStringSchema = z
     return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
   });
 
+const OptionalTrackingTokenSecretSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z.string().min(32, 'TRACKING_TOKEN_SECRET must be at least 32 characters').optional()
+);
+
+const OptionalJurisdictionIdSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  JurisdictionIdSchema.optional()
+);
+
 const GatewayEnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -61,6 +76,8 @@ const GatewayEnvSchema = z.object({
   LOCATION_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50055'),
   JWT_ISSUER: z.string().trim().min(1).default(DEFAULT_JWT_ISSUER),
   JWT_AUDIENCE: z.string().trim().min(1).default(DEFAULT_JWT_AUDIENCE),
+  TRACKING_TOKEN_SECRET: OptionalTrackingTokenSecretSchema,
+  DEFAULT_JURISDICTION_ID: OptionalJurisdictionIdSchema,
   GRPC_DEFAULT_DEADLINE_MS: z.coerce.number().int().positive().default(1500),
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
@@ -80,6 +97,8 @@ export interface GatewayConfig {
   readonly locationServiceAddr: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
+  readonly trackingTokenSecret?: string;
+  readonly defaultJurisdictionId?: JurisdictionId;
   readonly grpcDefaultDeadlineMs: number;
   readonly rateLimitMaxRequests: number;
   readonly rateLimitWindowMs: number;
@@ -107,6 +126,12 @@ export function loadGatewayConfig(
     locationServiceAddr: parsed.LOCATION_SERVICE_ADDR,
     jwtIssuer: parsed.JWT_ISSUER,
     jwtAudience: parsed.JWT_AUDIENCE,
+    ...(parsed.TRACKING_TOKEN_SECRET !== undefined
+      ? { trackingTokenSecret: parsed.TRACKING_TOKEN_SECRET }
+      : {}),
+    ...(parsed.DEFAULT_JURISDICTION_ID !== undefined
+      ? { defaultJurisdictionId: parsed.DEFAULT_JURISDICTION_ID }
+      : {}),
     grpcDefaultDeadlineMs: parsed.GRPC_DEFAULT_DEADLINE_MS,
     rateLimitMaxRequests: parsed.RATE_LIMIT_MAX_REQUESTS,
     rateLimitWindowMs: parsed.RATE_LIMIT_WINDOW_MS,

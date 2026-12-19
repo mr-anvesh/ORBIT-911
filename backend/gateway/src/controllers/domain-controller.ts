@@ -1,11 +1,12 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { Request, RequestHandler, Response } from 'express';
 import { z } from 'zod';
-import { requireRequestAuth } from '@orbit/auth-middleware';
+import { requireRequestAuth, type JwksVerifier } from '@orbit/auth-middleware';
 import {
   ApproveIncidentRequestSchema,
   CallerLocationSchema,
   ComputeRouteEtaRequestSchema,
+  CorrelationIdSchema,
   DomainError,
   E164PhoneNumberSchema,
   IncidentIdSchema,
@@ -26,10 +27,19 @@ import {
 import type { GatewayConfig } from '../config/index.js';
 import { getValidatedBody, getValidatedParams, getValidatedQuery } from '../middleware/validate.js';
 import type { GatewayService } from '../services/gateway-service.js';
+import { ADMIN_JWT_COOKIE_NAME } from '../utils/cookies.js';
 import { buildGrpcContextFromRequest } from './context.js';
 
 export const IncidentIdParamSchema = z.object({
   id: IncidentIdSchema,
+});
+
+export const TrackingTicketParamSchema = z.object({
+  ticketId: IncidentIdSchema,
+});
+
+export const TrackingQuerySchema = z.object({
+  token: z.string().trim().min(1).optional(),
 });
 
 export const CreateCallSessionBodySchema = z
@@ -40,8 +50,17 @@ export const CreateCallSessionBodySchema = z
   })
   .default({});
 
+export const SubmitManualIntakeBodySchema = z.object({
+  transcript: z.string().trim().min(1),
+  callerPhone: E164PhoneNumberSchema.optional(),
+  callerLocation: CallerLocationSchema.optional(),
+  correlationId: CorrelationIdSchema.optional(),
+  jurisdictionId: JurisdictionIdSchema.optional(),
+});
+
 export interface DomainController {
   readonly createCallSession: RequestHandler;
+  readonly submitManualIntake: RequestHandler;
   readonly ingestVapiWebhook: RequestHandler;
   readonly listIncidents: RequestHandler;
   readonly getIncident: RequestHandler;
@@ -51,8 +70,40 @@ export interface DomainController {
   readonly triggerDispatch: RequestHandler;
   readonly ingestLocation: RequestHandler;
   readonly setResponderDuty: RequestHandler;
+  readonly getActiveAssignment: RequestHandler;
+  readonly getTrackingSnapshot: RequestHandler;
   readonly computeRouteEta: RequestHandler;
   readonly nearbyPlaces: RequestHandler;
+}
+
+function extractTrackingToken(req: Request, queryToken: string | undefined): string | undefined {
+  if (queryToken !== undefined && queryToken.length > 0) {
+    return queryToken;
+  }
+  const headerToken = req.get('x-tracking-token')?.trim();
+  if (headerToken !== undefined && headerToken.length > 0) {
+    return headerToken;
+  }
+  const authHeader = req.get('authorization');
+  if (authHeader !== undefined) {
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    const bearer = match?.[1]?.trim();
+    if (bearer !== undefined && bearer.length > 0) {
+      return bearer;
+    }
+  }
+  return undefined;
+}
+
+function extractAdminCookieToken(req: Request): string | undefined {
+  const parsedCookies: unknown = req.cookies;
+  if (typeof parsedCookies === 'object' && parsedCookies !== null) {
+    const descriptor = Object.getOwnPropertyDescriptor(parsedCookies, ADMIN_JWT_COOKIE_NAME);
+    if (typeof descriptor?.value === 'string' && descriptor.value.trim().length > 0) {
+      return descriptor.value.trim();
+    }
+  }
+  return undefined;
 }
 
 function verifyWebhookSecret(req: Request, expectedSecret: string | undefined): void {
@@ -98,7 +149,8 @@ function resolveDispatchIdempotencyKey(req: Request, bodyKey: IdempotencyKey): I
  */
 export function createDomainController(
   gatewayService: GatewayService,
-  config: GatewayConfig
+  config: GatewayConfig,
+  jwksVerifier: Pick<JwksVerifier, 'verifyAdminJwt'>
 ): DomainController {
   return {
     async createCallSession(req: Request, res: Response): Promise<void> {
@@ -118,6 +170,15 @@ export function createDomainController(
         trackingToken: response.trackingToken,
         expiresAt: new Date(response.expiresAtUnixMs).toISOString(),
       });
+    },
+
+    async submitManualIntake(req: Request, res: Response): Promise<void> {
+      const body = getValidatedBody(req, SubmitManualIntakeBodySchema);
+      const response = await gatewayService.submitManualIntake(
+        body,
+        buildGrpcContextFromRequest(req)
+      );
+      res.status(202).json(response);
     },
 
     async ingestVapiWebhook(req: Request, res: Response): Promise<void> {
@@ -242,6 +303,52 @@ export function createDomainController(
         buildGrpcContextFromRequest(req)
       );
       res.status(200).json(response);
+    },
+
+    async getActiveAssignment(req: Request, res: Response): Promise<void> {
+      const caller = requireRequestAuth(req);
+      const rawUnitId = req.get('x-unit-id')?.trim();
+      const headerUnitId = rawUnitId !== undefined && rawUnitId.length > 0 ? rawUnitId : undefined;
+      const response = await gatewayService.getActiveAssignment(
+        caller,
+        headerUnitId,
+        buildGrpcContextFromRequest(req)
+      );
+      res.status(200).json(response);
+    },
+
+    async getTrackingSnapshot(req: Request, res: Response): Promise<void> {
+      const params = getValidatedParams(req, TrackingTicketParamSchema);
+      const query = getValidatedQuery(req, TrackingQuerySchema);
+      const incidentId = parseIncidentId(params.ticketId);
+      const trackingToken = extractTrackingToken(req, query.token);
+      const ctx = buildGrpcContextFromRequest(req);
+
+      if (trackingToken !== undefined) {
+        const snapshot = await gatewayService.getTrackingSnapshot(
+          incidentId,
+          { kind: 'trackingToken', token: trackingToken },
+          ctx
+        );
+        res.status(200).json(snapshot);
+        return;
+      }
+
+      const cookieToken = extractAdminCookieToken(req);
+      if (cookieToken === undefined) {
+        throw new DomainError({
+          code: 'UNAUTHORIZED',
+          message: 'Missing tracking token or authentication cookie',
+        });
+      }
+
+      const caller = await jwksVerifier.verifyAdminJwt(cookieToken);
+      const snapshot = await gatewayService.getTrackingSnapshot(
+        incidentId,
+        { kind: 'caller', caller },
+        ctx
+      );
+      res.status(200).json(snapshot);
     },
 
     async computeRouteEta(req: Request, res: Response): Promise<void> {

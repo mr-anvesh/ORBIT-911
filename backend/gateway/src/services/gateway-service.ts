@@ -1,15 +1,26 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { errors as joseErrors, jwtVerify } from 'jose';
 import type { JwksFetcher } from '@orbit/auth-middleware';
 import {
   AdminSessionSchema,
+  DEFAULT_JWT_AUDIENCE,
+  DEFAULT_JWT_ISSUER,
+  DomainError,
+  IncidentIdSchema,
+  JurisdictionIdSchema,
   parseTrackingToken,
+  parseUserId,
   type AdminJwtClaims,
   type AdminLoginRequest,
   type AdminSession,
   type ApproveIncidentRequest,
+  type CallerLocation,
   type ComputeRouteEtaRequest,
+  type CorrelationId,
+  type E164PhoneNumber,
   type IncidentId,
   type IngestLocationRequest,
+  type JurisdictionId,
   type ListIncidentsQuery,
   type NearbyPlacesRequest,
   type RejectIncidentRequest,
@@ -34,6 +45,119 @@ export interface CreateCallSessionInput {
     readonly address?: string;
   };
   readonly clientIp: string;
+}
+
+export interface SubmitManualIntakeInput {
+  readonly transcript: string;
+  readonly callerPhone?: E164PhoneNumber;
+  readonly callerLocation?: CallerLocation;
+  readonly correlationId?: CorrelationId;
+  readonly jurisdictionId?: JurisdictionId;
+}
+
+export interface ManualIntakeResult {
+  readonly incidentId: string;
+  readonly status: string;
+  readonly trackingToken: string;
+  readonly deduplicated: boolean;
+}
+
+export interface ResponderAssignmentView {
+  readonly assignmentId: string;
+  readonly incidentId: string;
+  readonly unitId: string;
+  readonly serviceType: string;
+  readonly status: string;
+  readonly callerLocation: {
+    readonly lat: number;
+    readonly lng: number;
+    readonly address?: string;
+  } | null;
+  readonly incidentSummary: string | null;
+  readonly aiSeverity: string | null;
+  readonly createdAt: string;
+}
+
+export interface ActiveAssignmentResult {
+  readonly assignment: ResponderAssignmentView | null;
+}
+
+export type TrackingAuthInput =
+  | { readonly kind: 'trackingToken'; readonly token: string }
+  | { readonly kind: 'caller'; readonly caller: AdminJwtClaims };
+
+export interface TrackingSnapshotResult {
+  readonly incidentId: string;
+  readonly status: string;
+  readonly callerLocation: {
+    readonly lat: number;
+    readonly lng: number;
+    readonly address?: string;
+  } | null;
+  readonly aiClassification: string | null;
+  readonly aiSeverity: string | null;
+  readonly aiSummary: string | null;
+  readonly etaSeconds: null;
+  readonly unitLocation: null;
+  readonly assignedUnitId: string | null;
+  readonly polyline: null;
+  readonly updatedAt: string;
+}
+
+const TRACKING_SERVICE_USER_ID = parseUserId('00000000-0000-4000-8000-000000000000');
+
+function isHs256FallbackError(error: unknown): boolean {
+  return (
+    error instanceof joseErrors.JOSEAlgNotAllowed ||
+    error instanceof joseErrors.JWSInvalid ||
+    error instanceof joseErrors.JWSSignatureVerificationFailed
+  );
+}
+
+function buildSyntheticTrackingCaller(jurisdictionId: JurisdictionId): AdminJwtClaims {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    sub: TRACKING_SERVICE_USER_ID,
+    email: 'tracking@orbit.internal',
+    role: 'dispatcher',
+    jurisdictionId,
+    jti: 'tracking-service',
+    iat: nowSec,
+    exp: nowSec + 60,
+  };
+}
+
+function redactIncidentToTrackingSnapshot(
+  incident: incidentV1.IncidentDetail
+): TrackingSnapshotResult {
+  const activeAssignment = incident.assignments.find(
+    (entry) => entry.releasedAt.trim().length === 0
+  );
+  const callerLocation =
+    incident.callerLocation !== undefined
+      ? {
+          lat: incident.callerLocation.lat,
+          lng: incident.callerLocation.lng,
+          ...(incident.callerLocation.address.trim().length > 0
+            ? { address: incident.callerLocation.address }
+            : {}),
+        }
+      : null;
+
+  return {
+    incidentId: incident.id,
+    status: incident.status,
+    callerLocation,
+    aiClassification:
+      incident.aiClassification.trim().length > 0 ? incident.aiClassification : null,
+    aiSeverity: incident.aiSeverity.trim().length > 0 ? incident.aiSeverity : null,
+    aiSummary: incident.aiSummary.trim().length > 0 ? incident.aiSummary : null,
+    etaSeconds: null,
+    unitLocation: null,
+    assignedUnitId: activeAssignment?.unitId ?? null,
+    polyline: null,
+    updatedAt: incident.updatedAt,
+  };
 }
 
 export interface AuthTokenBundle {
@@ -164,6 +288,10 @@ function extractVapiFields(
 export interface GatewayServiceOptions {
   readonly clients: GatewayGrpcClients;
   readonly redis?: Pick<RedisCommandClient, 'ping'>;
+  readonly trackingTokenSecret?: string;
+  readonly defaultJurisdictionId?: JurisdictionId;
+  readonly jwtIssuer?: string;
+  readonly jwtAudience?: string;
 }
 
 /**
@@ -173,10 +301,21 @@ export interface GatewayServiceOptions {
 export class GatewayService {
   private readonly clients: GatewayGrpcClients;
   private readonly redis?: Pick<RedisCommandClient, 'ping'>;
+  private readonly trackingSecretKey?: Uint8Array;
+  private readonly defaultJurisdictionId?: JurisdictionId;
+  private readonly jwtIssuer: string;
+  private readonly jwtAudience: string;
 
   public constructor(options: GatewayServiceOptions) {
     this.clients = options.clients;
     this.redis = options.redis;
+    this.trackingSecretKey =
+      options.trackingTokenSecret !== undefined
+        ? new TextEncoder().encode(options.trackingTokenSecret)
+        : undefined;
+    this.defaultJurisdictionId = options.defaultJurisdictionId;
+    this.jwtIssuer = options.jwtIssuer ?? DEFAULT_JWT_ISSUER;
+    this.jwtAudience = options.jwtAudience ?? DEFAULT_JWT_AUDIENCE;
   }
 
   public async checkReadiness(ctx: GrpcCallContext): Promise<ReadinessStatus> {
@@ -320,6 +459,234 @@ export class GatewayService {
     const intake = requireServiceClient(this.clients.intake, 'IntakeService');
     const rpcReq = extractVapiFields(body, rawBody, ctx.correlationId);
     return intake.ingestWebhook(rpcReq, ctx);
+  }
+
+  public async submitManualIntake(
+    input: SubmitManualIntakeInput,
+    ctx: GrpcCallContext
+  ): Promise<ManualIntakeResult> {
+    const intake = requireServiceClient(this.clients.intake, 'IntakeService');
+    const providerEventId =
+      input.correlationId !== undefined
+        ? createHash('sha256')
+            .update(`manual:${input.correlationId}:${input.transcript}`)
+            .digest('hex')
+        : randomUUID();
+
+    const response = await intake.ingestWebhook(
+      {
+        provider: 'manual',
+        providerEventId,
+        providerCallId: input.correlationId ?? '',
+        correlationId: input.correlationId ?? '',
+        eventType: 'manual.intake',
+        jurisdictionId: input.jurisdictionId ?? '',
+        callerPhone: input.callerPhone ?? '',
+        ...(input.callerLocation !== undefined
+          ? {
+              callerLocation: {
+                lat: input.callerLocation.lat,
+                lng: input.callerLocation.lng,
+                address: input.callerLocation.address ?? '',
+              },
+            }
+          : {}),
+        transcript: input.transcript,
+        rawPayloadJson: JSON.stringify(input),
+        receivedAt: new Date().toISOString(),
+      },
+      ctx
+    );
+
+    return {
+      incidentId: response.incidentId,
+      status: response.status,
+      trackingToken: response.trackingToken,
+      deduplicated: response.deduplicated,
+    };
+  }
+
+  public async getActiveAssignment(
+    caller: AdminJwtClaims,
+    unitId: string | undefined,
+    ctx: GrpcCallContext
+  ): Promise<ActiveAssignmentResult> {
+    const dispatch = requireServiceClient(this.clients.dispatch, 'DispatchService');
+    const response = await dispatch.getActiveAssignment(
+      {
+        responderId: caller.sub,
+        unitId: unitId ?? '',
+      },
+      { ...ctx, caller }
+    );
+
+    if (!response.hasActive || response.assignment === undefined) {
+      return { assignment: null };
+    }
+
+    const assignment = response.assignment;
+    const hasLocation =
+      assignment.incidentLat !== 0 ||
+      assignment.incidentLng !== 0 ||
+      assignment.incidentAddress.trim().length > 0;
+
+    return {
+      assignment: {
+        assignmentId: assignment.assignmentId,
+        incidentId: assignment.incidentId,
+        unitId: assignment.unitId,
+        serviceType: assignment.serviceType,
+        status: assignment.status,
+        callerLocation: hasLocation
+          ? {
+              lat: assignment.incidentLat,
+              lng: assignment.incidentLng,
+              ...(assignment.incidentAddress.trim().length > 0
+                ? { address: assignment.incidentAddress }
+                : {}),
+            }
+          : null,
+        incidentSummary:
+          assignment.incidentSummary.trim().length > 0 ? assignment.incidentSummary : null,
+        aiSeverity: assignment.aiSeverity.trim().length > 0 ? assignment.aiSeverity : null,
+        createdAt: assignment.createdAt,
+      },
+    };
+  }
+
+  private async resolveTrackingCaller(
+    incidentId: IncidentId,
+    token: string,
+    ctx: GrpcCallContext
+  ): Promise<{ readonly caller: AdminJwtClaims; readonly jurisdictionId: JurisdictionId }> {
+    if (this.trackingSecretKey !== undefined) {
+      let hsPayload: Record<string, unknown> | undefined;
+      try {
+        const verified = await jwtVerify(token, this.trackingSecretKey, {
+          algorithms: ['HS256'],
+          issuer: this.jwtIssuer,
+          audience: this.jwtAudience,
+        });
+        hsPayload = verified.payload;
+      } catch (error) {
+        if (error instanceof joseErrors.JWTExpired) {
+          throw new DomainError({
+            code: 'UNAUTHORIZED',
+            message: 'Tracking token has expired',
+            cause: error,
+          });
+        }
+        if (!isHs256FallbackError(error)) {
+          throw new DomainError({
+            code: 'UNAUTHORIZED',
+            message: 'Invalid tracking token',
+            cause: error,
+          });
+        }
+      }
+
+      if (hsPayload !== undefined) {
+        const parsedIncidentId = IncidentIdSchema.safeParse(hsPayload['incidentId']);
+        if (hsPayload['scope'] !== 'tracking' || !parsedIncidentId.success) {
+          throw new DomainError({
+            code: 'UNAUTHORIZED',
+            message: 'Invalid tracking token claims',
+          });
+        }
+        if (parsedIncidentId.data !== incidentId) {
+          throw new DomainError({
+            code: 'FORBIDDEN',
+            message: 'Tracking token is not valid for the requested incident',
+          });
+        }
+        const parsedJurisdiction = JurisdictionIdSchema.safeParse(hsPayload['jurisdictionId']);
+        const jurisdictionId = parsedJurisdiction.success
+          ? parsedJurisdiction.data
+          : this.defaultJurisdictionId;
+        if (jurisdictionId === undefined) {
+          throw new DomainError({
+            code: 'UNAUTHORIZED',
+            message: 'Tracking token is missing jurisdictionId',
+          });
+        }
+        return { caller: buildSyntheticTrackingCaller(jurisdictionId), jurisdictionId };
+      }
+    }
+
+    const verified = await this.clients.auth.verifyTrackingToken(
+      {
+        trackingToken: token,
+        expectedIncidentId: incidentId,
+      },
+      ctx
+    );
+
+    if (!verified.valid) {
+      throw new DomainError({
+        code: 'UNAUTHORIZED',
+        message: 'Invalid tracking token',
+      });
+    }
+    if (verified.incidentId !== incidentId) {
+      throw new DomainError({
+        code: 'FORBIDDEN',
+        message: 'Tracking token is not valid for the requested incident',
+      });
+    }
+
+    const parsedJurisdiction = JurisdictionIdSchema.safeParse(verified.jurisdictionId);
+    const jurisdictionId = parsedJurisdiction.success
+      ? parsedJurisdiction.data
+      : this.defaultJurisdictionId;
+    if (jurisdictionId === undefined) {
+      throw new DomainError({
+        code: 'UNAUTHORIZED',
+        message: 'Tracking token is missing jurisdictionId',
+      });
+    }
+    return { caller: buildSyntheticTrackingCaller(jurisdictionId), jurisdictionId };
+  }
+
+  public async getTrackingSnapshot(
+    incidentId: IncidentId,
+    auth: TrackingAuthInput,
+    ctx: GrpcCallContext
+  ): Promise<TrackingSnapshotResult> {
+    let effectiveCaller: AdminJwtClaims;
+    let jurisdictionId: JurisdictionId;
+
+    if (auth.kind === 'trackingToken') {
+      const resolved = await this.resolveTrackingCaller(incidentId, auth.token, ctx);
+      effectiveCaller = resolved.caller;
+      jurisdictionId = resolved.jurisdictionId;
+    } else {
+      if (auth.caller.role === 'responder') {
+        throw new DomainError({
+          code: 'FORBIDDEN',
+          message: 'Insufficient role permissions',
+        });
+      }
+      effectiveCaller = auth.caller;
+      jurisdictionId = auth.caller.jurisdictionId;
+    }
+
+    const incidentClient = requireServiceClient(this.clients.incident, 'IncidentService');
+    const response = await incidentClient.getIncident(
+      {
+        incidentId,
+        jurisdictionId,
+      },
+      { ...ctx, caller: effectiveCaller }
+    );
+
+    if (response.incident === undefined) {
+      throw new DomainError({
+        code: 'NOT_FOUND',
+        message: 'Incident not found',
+      });
+    }
+
+    return redactIncidentToTrackingSnapshot(response.incident);
   }
 
   public async listIncidents(

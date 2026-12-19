@@ -7,6 +7,7 @@ import { createIncidentRoutes } from './incidents.js';
 import { createIntakeRoutes } from './intake.js';
 import { createMapsRoutes } from './maps.js';
 import { createResponderRoutes } from './responders.js';
+import { createTrackingRoutes } from './tracking.js';
 
 export interface V1RoutesDeps {
   readonly authController: AuthController;
@@ -56,6 +57,7 @@ export function createV1Router(deps: V1RoutesDeps): Router {
       requireCookieAuth: deps.requireCookieAuth,
     })
   );
+  router.use('/tracking', createTrackingRoutes(deps.domainController));
 
   return router;
 }
