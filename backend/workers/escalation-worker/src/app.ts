@@ -53,7 +53,6 @@ export function createEscalationWorker(options: EscalationWorkerOptions): Escala
       timer = undefined;
       void executeTick();
     }, options.config.scanIntervalMs);
-    timer.unref?.();
   };
 
   const executeTick = async (): Promise<void> => {
