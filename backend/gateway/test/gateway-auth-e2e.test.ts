@@ -55,9 +55,9 @@ function bindAuthServer(authApp: AuthGrpcApp): Promise<number> {
 }
 
 describe('@orbit/gateway <-> @orbit/auth-service live gRPC E2E', () => {
-  let authApp: AuthGrpcApp;
-  let grpcClients: GatewayGrpcClients;
-  let gatewayApp: ReturnType<typeof createGatewayApp>['app'];
+  let authApp: AuthGrpcApp | undefined;
+  let grpcClients: GatewayGrpcClients | undefined;
+  let gatewayApp: ReturnType<typeof createGatewayApp>;
 
   beforeAll(async () => {
     const sink = new Writable({
@@ -70,7 +70,7 @@ describe('@orbit/gateway <-> @orbit/auth-service live gRPC E2E', () => {
 
     const repository = new InMemoryAuthRepository();
     const passwordHash = await hashPassword(ADMIN_PASSWORD, 12);
-    repository.seedUser({
+    repository.seedAdmin({
       id: USER_ID,
       email: ADMIN_EMAIL,
       passwordHash,
@@ -107,19 +107,21 @@ describe('@orbit/gateway <-> @orbit/auth-service live gRPC E2E', () => {
       config: gatewayConfig,
       clients: grpcClients,
       logger: gatewayLogger,
-    }).app;
+    });
   });
 
   afterAll(async () => {
-    grpcClients.close();
-    await authApp.shutdown();
+    grpcClients?.close();
+    if (authApp !== undefined) {
+      await authApp.shutdown();
+    }
   });
 
   it('authenticates end-to-end over gRPC: readyz -> login -> session -> tracking token -> refresh rotation & reuse detection -> logout', async () => {
     const readyRes = await request(gatewayApp).get('/readyz');
     expect(readyRes.status).toBe(200);
     expect(readyRes.body).toEqual({
-      ok: true,
+      status: 'ready',
       checks: {
         authGrpc: 'ok',
         redis: 'disabled',
