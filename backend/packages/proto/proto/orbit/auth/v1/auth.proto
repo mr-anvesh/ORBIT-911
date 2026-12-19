@@ -1,0 +1,95 @@
+syntax = "proto3";
+
+package orbit.auth.v1;
+
+service AuthService {
+  rpc LoginAdmin(LoginAdminRequest) returns (LoginAdminResponse);
+  rpc RefreshSession(RefreshSessionRequest) returns (RefreshSessionResponse);
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+  rpc GetJwks(GetJwksRequest) returns (GetJwksResponse);
+  rpc IssueTrackingToken(IssueTrackingTokenRequest) returns (IssueTrackingTokenResponse);
+  rpc VerifyTrackingToken(VerifyTrackingTokenRequest) returns (VerifyTrackingTokenResponse);
+}
+
+message AdminUser {
+  string id = 1;
+  string email = 2;
+  string role = 3;
+  string jurisdiction_id = 4;
+}
+
+message LoginAdminRequest {
+  string email = 1;
+  string password = 2;
+  string user_agent = 3;
+  string ip_address = 4;
+}
+
+message LoginAdminResponse {
+  string access_token = 1;
+  string refresh_token = 2;
+  int64 expires_in_seconds = 3;
+  int64 refresh_expires_in_seconds = 4;
+  AdminUser user = 5;
+}
+
+message RefreshSessionRequest {
+  string refresh_token = 1;
+  string user_agent = 2;
+  string ip_address = 3;
+}
+
+message RefreshSessionResponse {
+  string access_token = 1;
+  string refresh_token = 2;
+  int64 expires_in_seconds = 3;
+  int64 refresh_expires_in_seconds = 4;
+  AdminUser user = 5;
+}
+
+message LogoutRequest {
+  string refresh_token = 1;
+  string user_id = 2;
+}
+
+message LogoutResponse {
+  bool success = 1;
+}
+
+message GetJwksRequest {}
+
+message JsonWebKey {
+  string kty = 1;
+  string use = 2;
+  string kid = 3;
+  string alg = 4;
+  string n = 5;
+  string e = 6;
+}
+
+message GetJwksResponse {
+  repeated JsonWebKey keys = 1;
+}
+
+message IssueTrackingTokenRequest {
+  string incident_id = 1;
+  string jurisdiction_id = 2;
+  int64 ttl_seconds = 3;
+}
+
+message IssueTrackingTokenResponse {
+  string tracking_token = 1;
+  int64 expires_at_unix_ms = 2;
+}
+
+message VerifyTrackingTokenRequest {
+  string tracking_token = 1;
+  string expected_incident_id = 2;
+}
+
+message VerifyTrackingTokenResponse {
+  bool valid = 1;
+  string incident_id = 2;
+  string jurisdiction_id = 3;
+  int64 expires_at_unix_ms = 4;
+}
