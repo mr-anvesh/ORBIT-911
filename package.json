@@ -1,0 +1,29 @@
+{
+  "name": "ai-911-dispatch-temp",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint",
+    "mcp": "cd mcp-server && node index.js",
+    "mcp:install": "cd mcp-server && npm install",
+    "mcp:inspect": "cd mcp-server && npx @modelcontextprotocol/inspector node index.js"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1",
+    "@supabase/supabase-js": "^2.99.1",
+    "@vapi-ai/web": "^2.5.2",
+    "mappls-web-maps": "^3.8.0",
+    "next": "^16.2.3",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "twilio": "^5.13.0",
+    "uuid": "^13.0.0"
+  },
+  "devDependencies": {
+    "eslint": "^9",
+    "eslint-config-next": "16.1.6"
+  }
+}

@@ -1,0 +1,1 @@
+Use the t3-pstack poteto-mode skill for all engineering tasks. Automatically select and apply relevant skills and engineering principles based on the task's complexity. Avoid unnecessary multi-agent execution for simple tasks.
