@@ -12,6 +12,10 @@ import { registerAuthRoutes } from './routes/auth-routes.js';
 import { AuthDomainService } from './services/auth-domain-service.js';
 import { loadOrGenerateRsaKeyPair, type AuthKeyPair, type PublicJwk } from './utils/crypto.js';
 
+export { loadAuthServiceConfig, type AuthServiceConfig } from './config/index.js';
+export { InMemoryAuthRepository, type AuthRepository } from './models/auth-repository.js';
+export { hashPassword } from './utils/crypto.js';
+
 export interface CreateAuthGrpcAppOptions {
   readonly config: AuthServiceConfig;
   readonly repository: AuthRepository;

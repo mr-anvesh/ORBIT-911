@@ -25,6 +25,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@orbit/auth-service": "workspace:*",
     "@types/cookie-parser": "^1.4.8",
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
