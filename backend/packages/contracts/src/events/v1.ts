@@ -111,6 +111,26 @@ export const DispatchAcknowledgedEventV1Schema = DomainEventEnvelopeBaseSchema.e
   }),
 });
 
+export const DispatchEscalationRequestedEventV1Schema = DomainEventEnvelopeBaseSchema.extend({
+  eventType: z.literal('dispatch.escalation_requested'),
+  payload: z.object({
+    incidentId: IncidentIdSchema,
+    assignmentId: AssignmentIdSchema,
+    attemptId: AttemptIdSchema,
+    responderId: ResponderIdSchema,
+    unitId: UnitIdSchema,
+    serviceType: ServiceTypeSchema,
+    attemptCount: z.number().int().positive(),
+    reason: z.string().min(1),
+    previousAttemptStatus: z.string().min(1),
+    nextAttemptStatus: z.enum(['no_response', 'failed']),
+    assignmentReleased: z.boolean(),
+    supervisorAttentionRequired: z.boolean(),
+    deadlineAt: z.iso.datetime(),
+    escalatedAt: z.iso.datetime(),
+  }),
+});
+
 export const ResponderLocationUpdatedEventV1Schema = DomainEventEnvelopeBaseSchema.extend({
   eventType: z.literal('responder.location_updated'),
   payload: z.object({
@@ -133,6 +153,7 @@ export const DomainEventV1Schema = z.discriminatedUnion('eventType', [
   IncidentResolvedEventV1Schema,
   DispatchAttemptRequestedEventV1Schema,
   DispatchAcknowledgedEventV1Schema,
+  DispatchEscalationRequestedEventV1Schema,
   ResponderLocationUpdatedEventV1Schema,
 ]);
 
@@ -159,6 +180,7 @@ export const EVENT_TO_QUEUE_MAP = {
   'incident.resolved': SQS_QUEUE_NAMES.NOTIFICATION_SEND,
   'dispatch.attempt_requested': SQS_QUEUE_NAMES.EMERGENCY_DISPATCH,
   'dispatch.acknowledged': SQS_QUEUE_NAMES.NOTIFICATION_SEND,
+  'dispatch.escalation_requested': SQS_QUEUE_NAMES.EMERGENCY_ESCALATION,
   'responder.location_updated': SQS_QUEUE_NAMES.LOCATION_GEOCODING,
 } as const satisfies Record<DomainEventTypeV1, SqsQueueName>;
 

@@ -50,6 +50,8 @@ export function ResponderPage() {
     fetchAssignmentSnapshot();
 
     const wsClient = new OrbitWsClient({
+      routePath: '/responder',
+      queryParams: { unitId: unitId.trim() },
       channels: [`unit:${unitId.trim()}:assignments`],
       onStateChange: setWsConnectionState,
       onGapDetected: () => {

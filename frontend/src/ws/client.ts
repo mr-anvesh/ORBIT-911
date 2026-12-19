@@ -29,6 +29,8 @@ export type WebSocketFactory = (url: string) => WebSocketLike;
 
 export interface OrbitWsClientOptions {
   readonly url?: string;
+  readonly routePath?: string;
+  readonly queryParams?: Readonly<Record<string, string | undefined>>;
   readonly channels?: readonly string[];
   readonly trackingToken?: string;
   readonly reconnectBaseDelayMs?: number;
@@ -60,7 +62,12 @@ export function getChannelForEvent(event: WsServerEvent): string {
   }
 }
 
-export function resolveDefaultWsUrl(explicitUrl?: string, trackingToken?: string): string {
+export function resolveDefaultWsUrl(
+  explicitUrl?: string,
+  trackingToken?: string,
+  routePath?: string,
+  queryParams?: Readonly<Record<string, string | undefined>>
+): string {
   const configured = explicitUrl ?? import.meta.env.VITE_WS_BASE_URL;
   let base: string;
   if (configured && configured.length > 0) {
@@ -69,14 +76,37 @@ export function resolveDefaultWsUrl(explicitUrl?: string, trackingToken?: string
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     base = `${protocol}//${window.location.host}/ws`;
   } else {
-    base = 'ws://localhost:4001/ws';
+    base = 'ws://localhost:4010/ws';
   }
 
-  if (!trackingToken) {
-    return base;
+  const normalizedBase = base.replace(/\/+$/, '');
+  const normalizedRoute =
+    routePath && routePath.length > 0
+      ? routePath.startsWith('/')
+        ? routePath
+        : `/${routePath}`
+      : '';
+  let target = `${normalizedBase}${normalizedRoute}`;
+
+  const params = new URLSearchParams();
+  if (queryParams) {
+    for (const [key, value] of Object.entries(queryParams)) {
+      if (value !== undefined && value.length > 0) {
+        params.set(key, value);
+      }
+    }
   }
-  const separator = base.includes('?') ? '&' : '?';
-  return `${base}${separator}trackingToken=${encodeURIComponent(trackingToken)}`;
+  if (trackingToken) {
+    params.set('token', trackingToken);
+  }
+
+  const encoded = params.toString();
+  if (encoded.length === 0) {
+    return target;
+  }
+  const separator = target.includes('?') ? '&' : '?';
+  target = `${target}${separator}${encoded}`;
+  return target;
 }
 
 /**
@@ -127,7 +157,12 @@ export class OrbitWsClient {
   private state: WsConnectionState = 'disconnected';
 
   public constructor(options: OrbitWsClientOptions = {}) {
-    this.url = resolveDefaultWsUrl(options.url, options.trackingToken);
+    this.url = resolveDefaultWsUrl(
+      options.url,
+      options.trackingToken,
+      options.routePath,
+      options.queryParams
+    );
     this.channels = [...(options.channels ?? [])];
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 1000;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30000;

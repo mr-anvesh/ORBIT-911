@@ -103,6 +103,7 @@ export function AdminDashboardPage() {
     }
 
     const client = new OrbitWsClient({
+      routePath: '/admin',
       channels: [`jurisdiction:${jurisdictionId}:incidents`, `jurisdiction:${jurisdictionId}:map`],
       onStateChange: (nextState) => {
         setWsConnectionState(nextState);

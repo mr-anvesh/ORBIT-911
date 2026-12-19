@@ -33,6 +33,7 @@ export function TrackingPage() {
     }
 
     const client = new OrbitWsClient({
+      routePath: `/track/${encodeURIComponent(ticketId)}`,
       channels: [`incident:${ticketId}:tracking`],
       trackingToken,
       onStateChange: setWsConnectionState,

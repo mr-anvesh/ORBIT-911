@@ -7,6 +7,7 @@ service LocationService {
   rpc FindNearestFreeCandidates(FindCandidatesRequest) returns (FindCandidatesResponse);
   rpc ComputeRouteEta(ComputeRouteEtaRequest) returns (ComputeRouteEtaResponse);
   rpc SetResponderDuty(SetResponderDutyRequest) returns (SetResponderDutyResponse);
+  rpc NearbyPlaces(NearbyPlacesRequest) returns (NearbyPlacesResponse);
 }
 
 message IngestLocationRequest {
@@ -86,4 +87,25 @@ message SetResponderDutyResponse {
   string unit_id = 2;
   string status = 3;
   string updated_at = 4;
+}
+
+message NearbyPlacesRequest {
+  double lat = 1;
+  double lng = 2;
+  double radius_meters = 3;
+  repeated string included_types = 4;
+  int32 max_result_count = 5;
+}
+
+message NearbyPlaceItem {
+  string id = 1;
+  string name = 2;
+  string address = 3;
+  double lat = 4;
+  double lng = 5;
+  repeated string types = 6;
+}
+
+message NearbyPlacesResponse {
+  repeated NearbyPlaceItem places = 1;
 }
