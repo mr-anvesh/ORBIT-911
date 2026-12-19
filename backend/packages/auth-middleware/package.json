@@ -1,0 +1,44 @@
+{
+  "name": "@orbit/auth-middleware",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./jwt": {
+      "types": "./dist/jwt.d.ts",
+      "default": "./dist/jwt.js"
+    },
+    "./express-middleware": {
+      "types": "./dist/express-middleware.d.ts",
+      "default": "./dist/express-middleware.js"
+    },
+    "./grpc-auth": {
+      "types": "./dist/grpc-auth.d.ts",
+      "default": "./dist/grpc-auth.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.13.4",
+    "@orbit/contracts": "workspace:*",
+    "@orbit/proto": "workspace:*",
+    "express": "^5.1.0",
+    "jose": "^6.0.10"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.1",
+    "@types/node": "^22.15.3",
+    "@types/supertest": "^6.0.3",
+    "supertest": "^7.1.0"
+  }
+}
