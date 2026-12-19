@@ -38,7 +38,7 @@ export interface IngestLocationCommand {
   readonly responderId: ResponderId;
   readonly unitId: UnitId;
   readonly jurisdictionId: JurisdictionId;
-  readonly serviceType: ServiceType;
+  readonly serviceType?: ServiceType;
   readonly lat: number;
   readonly lng: number;
   readonly accuracyMeters?: number;
@@ -132,11 +132,24 @@ export class LocationDomainService {
   }
 
   public async ingestLocation(command: IngestLocationCommand): Promise<IngestLocationOutcome> {
+    let serviceType = command.serviceType;
+    if (serviceType === undefined) {
+      const resolved = await this.repository.resolveResponderServiceType?.(command.unitId);
+      if (resolved === null || resolved === undefined) {
+        throw new DomainError({
+          code: 'VALIDATION_ERROR',
+          message:
+            'Responder serviceType could not be resolved; call SetResponderDuty first or provide serviceType',
+        });
+      }
+      serviceType = resolved;
+    }
+
     const result = await this.repository.ingestLocation({
       responderId: command.responderId,
       unitId: command.unitId,
       jurisdictionId: command.jurisdictionId,
-      serviceType: command.serviceType,
+      serviceType,
       lat: command.lat,
       lng: command.lng,
       observedAt: command.observedAt,

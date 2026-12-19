@@ -18,12 +18,17 @@ import {
   type LocationDomainService,
 } from '../services/location-domain-service.js';
 
+const OptionalServiceTypeSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  ServiceTypeSchema.optional()
+);
+
 const IngestLocationProtoSchema = z
   .object({
     responderId: ResponderIdSchema,
     unitId: UnitIdSchema,
     jurisdictionId: JurisdictionIdSchema,
-    serviceType: ServiceTypeSchema,
+    serviceType: OptionalServiceTypeSchema,
     lat: z.number(),
     lng: z.number(),
     accuracyMeters: z.number().finite().nonnegative(),
@@ -180,7 +185,7 @@ export class LocationController {
       responderId: input.responderId,
       unitId: input.unitId,
       jurisdictionId: input.jurisdictionId,
-      serviceType: input.serviceType,
+      ...(input.serviceType !== undefined ? { serviceType: input.serviceType } : {}),
       lat: input.lat,
       lng: input.lng,
       accuracyMeters: input.accuracyMeters,

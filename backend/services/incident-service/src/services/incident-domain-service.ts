@@ -246,7 +246,12 @@ export class IncidentDomainService {
       expectedVersion: input.expectedVersion,
       now,
       prepare: (current) => {
-        assertAllowedTransition(current.status, 'approved');
+        // Allow human-in-the-loop approval when AI enrichment degraded to manual review.
+        const isManualReviewOverride =
+          current.status === 'new' && current.aiStatus === 'manual_review_required';
+        if (!isManualReviewOverride) {
+          assertAllowedTransition(current.status, 'approved');
+        }
 
         const dispatchServices =
           input.dispatchServices !== undefined && input.dispatchServices.length > 0
