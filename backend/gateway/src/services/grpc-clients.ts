@@ -287,6 +287,21 @@ export function wrapLocationServiceClient(
       invokeUnaryRpc(client.computeRouteEta.bind(client), req, ctx, defaultDeadlineMs),
     setResponderDuty: (req, ctx) =>
       invokeUnaryRpc(client.setResponderDuty.bind(client), req, ctx, defaultDeadlineMs),
+    nearbyPlaces: async (req, ctx) => {
+      const response = await invokeUnaryRpc(
+        client.nearbyPlaces.bind(client),
+        {
+          lat: req.lat,
+          lng: req.lng,
+          radiusMeters: req.radiusMeters,
+          includedTypes: req.includedTypes ?? [],
+          maxResultCount: req.maxResultCount,
+        },
+        ctx,
+        defaultDeadlineMs
+      );
+      return { places: response.places };
+    },
     close: () => client.close(),
   };
 }

@@ -1,0 +1,697 @@
+import request from 'supertest';
+import { Writable } from 'node:stream';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { requireGrpcClaims } from '@orbit/auth-middleware';
+import {
+  InMemoryAuthRepository,
+  createAuthGrpcApp,
+  hashPassword,
+  loadAuthServiceConfig,
+  type AuthGrpcApp,
+} from '@orbit/auth-service';
+import {
+  DomainError,
+  parseCorrelationId,
+  parseIncidentId,
+  parseJurisdictionId,
+  parseUserId,
+} from '@orbit/contracts';
+import { createLogger } from '@orbit/observability';
+import {
+  GrpcStatus,
+  Server,
+  ServerCredentials,
+  createGrpcError,
+  dispatchV1,
+  locationV1,
+} from '@orbit/proto';
+import {
+  InMemoryIncidentRepository,
+  createIncidentGrpcApp,
+  loadIncidentServiceConfig,
+  type IncidentGrpcApp,
+  type IncidentRecord,
+} from '../../services/incident-service/src/app.js';
+import {
+  InMemoryIntakeRepository,
+  createIntakeGrpcApp,
+  loadIntakeServiceConfig,
+  type IntakeGrpcApp,
+} from '../../services/intake-service/src/app.js';
+import { createGatewayApp } from '../src/app.js';
+import { loadGatewayConfig } from '../src/config/index.js';
+import { createGatewayGrpcClients, type GatewayGrpcClients } from '../src/services/grpc-clients.js';
+
+const USER_ID = parseUserId('11111111-1111-4111-8111-111111111111');
+const JURISDICTION_ID = parseJurisdictionId('22222222-2222-4222-8222-222222222222');
+const APPROVED_INCIDENT_ID = parseIncidentId('33333333-3333-4333-8333-333333333333');
+const REJECT_INCIDENT_ID = parseIncidentId('44444444-4444-4444-8444-444444444444');
+const DISPATCHED_INCIDENT_ID = parseIncidentId('55555555-5555-4555-8555-555555555555');
+const ADMIN_EMAIL = 'domain-e2e-admin@orbit.dev';
+const ADMIN_PASSWORD = 'correct-horse-battery-staple!';
+const ALLOWED_ORIGIN = 'https://console.orbit.dev';
+const VAPI_SECRET = 'e2e-vapi-webhook-secret';
+const TRACKING_SECRET = 'e2e-tracking-token-secret-at-least-32-chars!';
+
+function getSetCookies(res: request.Response): string[] {
+  const raw = res.headers['set-cookie'];
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  return typeof raw === 'string' ? [raw] : [];
+}
+
+function extractCookiePair(setCookies: readonly string[], name: string): string {
+  const match = setCookies.find((entry) => entry.startsWith(`${name}=`));
+  if (match === undefined) {
+    throw new Error(`Missing Set-Cookie header for ${name}`);
+  }
+  return match.split(';')[0] ?? '';
+}
+
+function bindGrpcServer(server: Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.bindAsync('127.0.0.1:0', ServerCredentials.createInsecure(), (error, boundPort) => {
+      if (error !== null) {
+        reject(error);
+        return;
+      }
+      resolve(boundPort);
+    });
+  });
+}
+
+function shutdownGrpcServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.tryShutdown((error) => {
+      if (error !== undefined) {
+        server.forceShutdown();
+      }
+      resolve();
+    });
+  });
+}
+
+function toGrpcError(error: unknown) {
+  if (error instanceof DomainError) {
+    switch (error.code) {
+      case 'UNAUTHORIZED':
+        return createGrpcError(GrpcStatus.UNAUTHENTICATED, error.message);
+      case 'FORBIDDEN':
+        return createGrpcError(GrpcStatus.PERMISSION_DENIED, error.message);
+      case 'NOT_FOUND':
+        return createGrpcError(GrpcStatus.NOT_FOUND, error.message);
+      case 'CONFLICT':
+      case 'VERSION_CONFLICT':
+        return createGrpcError(GrpcStatus.ABORTED, error.message);
+      case 'VALIDATION_ERROR':
+        return createGrpcError(GrpcStatus.INVALID_ARGUMENT, error.message);
+      default:
+        return createGrpcError(GrpcStatus.FAILED_PRECONDITION, error.message);
+    }
+  }
+  return createGrpcError(
+    GrpcStatus.INTERNAL,
+    error instanceof Error ? error.message : 'Unexpected gRPC server error'
+  );
+}
+
+function makeIncidentRecord(
+  overrides: Partial<IncidentRecord> & Pick<IncidentRecord, 'id' | 'status'>
+): IncidentRecord {
+  const baseTime = new Date('2026-12-20T00:00:00.000Z');
+  return {
+    jurisdictionId: JURISDICTION_ID,
+    callId: `call-${overrides.id}`,
+    correlationId: parseCorrelationId(`corr-${overrides.id}`),
+    callerPhone: '+14155550100',
+    callerLocation: { lat: 37.7749, lng: -122.4194, address: '1 Market St, San Francisco, CA' },
+    transcript: 'Smoke reported on the second floor.',
+    aiClassification: 'fire',
+    aiSeverity: 'high',
+    aiSummary: 'Active structure fire',
+    aiRecommendedDispatch: ['fire'],
+    aiNotes: 'Dispatch closest engine company.',
+    aiStatus: 'completed',
+    adminNotes: null,
+    version: 1,
+    createdAt: baseTime,
+    updatedAt: baseTime,
+    assignments: [],
+    ...overrides,
+  };
+}
+
+describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
+  let authApp: AuthGrpcApp | undefined;
+  let intakeApp: IntakeGrpcApp | undefined;
+  let incidentApp: IncidentGrpcApp | undefined;
+  let dispatchServer: Server | undefined;
+  let locationServer: Server | undefined;
+  let grpcClients: GatewayGrpcClients | undefined;
+  let gatewayApp: ReturnType<typeof createGatewayApp>;
+
+  const dispatchOperations = new Map<string, dispatchV1.TriggerDispatchResponse>();
+  const dispatchCalls: Array<{
+    incidentId: string;
+    idempotencyKey: string;
+    userId: string;
+    jurisdictionId: string;
+  }> = [];
+
+  const responderDuty = new Map<string, { status: string; serviceType: string }>();
+  const responderSeq = new Map<string, number>();
+  const nearbyCalls: Array<{
+    request: locationV1.NearbyPlacesRequest;
+    userId: string;
+    jurisdictionId: string;
+  }> = [];
+
+  let adminCookie = '';
+
+  beforeAll(async () => {
+    const sink = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback();
+      },
+    });
+    const silentLogger = (service: string) => createLogger({ service, destination: sink });
+
+    // 1. Real auth-service
+    const authRepo = new InMemoryAuthRepository();
+    const passwordHash = await hashPassword(ADMIN_PASSWORD, 12);
+    authRepo.seedAdmin({
+      id: USER_ID,
+      email: ADMIN_EMAIL,
+      passwordHash,
+      role: 'admin',
+      jurisdictionId: JURISDICTION_ID,
+      isActive: true,
+    });
+    authApp = await createAuthGrpcApp({
+      config: loadAuthServiceConfig({ NODE_ENV: 'test', BCRYPT_ROUNDS: '12' }),
+      repository: authRepo,
+      logger: silentLogger('auth-e2e'),
+    });
+    const authPort = await bindGrpcServer(authApp.server);
+
+    // 2. Real intake-service
+    intakeApp = await createIntakeGrpcApp({
+      config: loadIntakeServiceConfig({
+        DEFAULT_JURISDICTION_ID: JURISDICTION_ID,
+        TRACKING_TOKEN_SECRET: TRACKING_SECRET,
+      }),
+      repository: new InMemoryIntakeRepository(),
+      logger: silentLogger('intake-e2e'),
+    });
+    const intakePort = await bindGrpcServer(intakeApp.server);
+
+    // 3. Real incident-service
+    const incidentRepo = new InMemoryIncidentRepository([
+      makeIncidentRecord({
+        id: APPROVED_INCIDENT_ID,
+        status: 'ai_analyzed',
+        createdAt: new Date('2026-12-20T00:03:00.000Z'),
+        updatedAt: new Date('2026-12-20T00:03:00.000Z'),
+      }),
+      makeIncidentRecord({
+        id: REJECT_INCIDENT_ID,
+        status: 'new',
+        aiStatus: 'pending',
+        aiClassification: null,
+        aiSeverity: null,
+        aiSummary: null,
+        aiRecommendedDispatch: [],
+        createdAt: new Date('2026-12-20T00:02:00.000Z'),
+        updatedAt: new Date('2026-12-20T00:02:00.000Z'),
+      }),
+      makeIncidentRecord({
+        id: DISPATCHED_INCIDENT_ID,
+        status: 'dispatched',
+        version: 3,
+        createdAt: new Date('2026-12-20T00:01:00.000Z'),
+        updatedAt: new Date('2026-12-20T00:01:00.000Z'),
+      }),
+    ]);
+    incidentApp = createIncidentGrpcApp({
+      config: loadIncidentServiceConfig({}),
+      repository: incidentRepo,
+      logger: silentLogger('incident-e2e'),
+    });
+    const incidentPort = await bindGrpcServer(incidentApp.server);
+
+    // 4. Wire-level DispatchService gRPC server enforcing caller claims & idempotency
+    dispatchServer = new Server();
+    const dispatchHandlers: dispatchV1.DispatchServiceServer = {
+      triggerDispatch(call, callback) {
+        try {
+          const claims = requireGrpcClaims(call.metadata);
+          const { incidentId, idempotencyKey, services } = call.request;
+          dispatchCalls.push({
+            incidentId,
+            idempotencyKey,
+            userId: claims.userId,
+            jurisdictionId: claims.jurisdictionId,
+          });
+          const key = `${claims.jurisdictionId}:${incidentId}:${idempotencyKey}`;
+          const existing = dispatchOperations.get(key);
+          if (existing !== undefined) {
+            callback(null, existing);
+            return;
+          }
+          const created: dispatchV1.TriggerDispatchResponse = {
+            dispatchOperationId: '66666666-6666-4666-8666-666666666666',
+            coverage: (services.length > 0 ? services : ['fire']).map((serviceType, idx) => ({
+              serviceType,
+              status: 'assigned',
+              assignedUnitId: `${serviceType.toUpperCase()}-0${idx + 1}`,
+            })),
+          };
+          dispatchOperations.set(key, created);
+          callback(null, created);
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+      acknowledgeAssignment(call, callback) {
+        try {
+          requireGrpcClaims(call.metadata);
+          callback(null, {});
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+      getActiveAssignment(call, callback) {
+        try {
+          requireGrpcClaims(call.metadata);
+          callback(null, { hasActive: false });
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+    };
+    dispatchServer.addService(dispatchV1.DispatchServiceService, dispatchHandlers);
+    const dispatchPort = await bindGrpcServer(dispatchServer);
+
+    // 5. Wire-level LocationService gRPC server including NearbyPlaces RPC
+    locationServer = new Server();
+    const locationHandlers: locationV1.LocationServiceServer = {
+      setResponderDuty(call, callback) {
+        try {
+          requireGrpcClaims(call.metadata);
+          const { responderId, unitId, serviceType, status } = call.request;
+          responderDuty.set(unitId, { status, serviceType });
+          callback(null, {
+            responderId,
+            unitId,
+            status,
+            updatedAt: '2026-12-20T00:05:00.000Z',
+          });
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+      ingestLocation(call, callback) {
+        try {
+          requireGrpcClaims(call.metadata);
+          const { unitId, seq } = call.request;
+          const latest = responderSeq.get(unitId) ?? 0;
+          if (seq <= latest) {
+            callback(null, {
+              accepted: false,
+              rejectionReason: 'stale_sequence',
+              latestSeq: latest,
+            });
+            return;
+          }
+          responderSeq.set(unitId, seq);
+          callback(null, {
+            accepted: true,
+            rejectionReason: '',
+            latestSeq: seq,
+          });
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+      findNearestFreeCandidates(call, callback) {
+        try {
+          requireGrpcClaims(call.metadata);
+          callback(null, { candidates: [], fallbackUsed: false });
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+      computeRouteEta(call, callback) {
+        try {
+          requireGrpcClaims(call.metadata);
+          callback(null, {
+            durationSeconds: 312,
+            distanceMeters: 2450,
+            encodedPolyline: 'encoded_route_e2e',
+            cached: false,
+            approximate: false,
+          });
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+      nearbyPlaces(call, callback) {
+        try {
+          const claims = requireGrpcClaims(call.metadata);
+          nearbyCalls.push({
+            request: call.request,
+            userId: claims.userId,
+            jurisdictionId: claims.jurisdictionId,
+          });
+          callback(null, {
+            places: [
+              {
+                id: 'place-hospital-1',
+                name: 'SF General Hospital',
+                address: '1001 Potrero Ave, San Francisco, CA',
+                lat: 37.7555,
+                lng: -122.4045,
+                types:
+                  call.request.includedTypes.length > 0 ? call.request.includedTypes : ['hospital'],
+              },
+            ],
+          });
+        } catch (error) {
+          callback(toGrpcError(error), null);
+        }
+      },
+    };
+    locationServer.addService(locationV1.LocationServiceService, locationHandlers);
+    const locationPort = await bindGrpcServer(locationServer);
+
+    const gatewayConfig = loadGatewayConfig({
+      NODE_ENV: 'test',
+      CORS_ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+      AUTH_SERVICE_ADDR: `127.0.0.1:${authPort}`,
+      INTAKE_SERVICE_ADDR: `127.0.0.1:${intakePort}`,
+      INCIDENT_SERVICE_ADDR: `127.0.0.1:${incidentPort}`,
+      DISPATCH_SERVICE_ADDR: `127.0.0.1:${dispatchPort}`,
+      LOCATION_SERVICE_ADDR: `127.0.0.1:${locationPort}`,
+      GRPC_DEFAULT_DEADLINE_MS: '2500',
+      VAPI_WEBHOOK_SECRET: VAPI_SECRET,
+    });
+
+    grpcClients = createGatewayGrpcClients(gatewayConfig, { connectPhase2Services: true });
+    gatewayApp = createGatewayApp({
+      config: gatewayConfig,
+      clients: grpcClients,
+      logger: silentLogger('gateway-e2e'),
+    });
+  });
+
+  afterAll(async () => {
+    grpcClients?.close();
+    await Promise.all([
+      authApp?.shutdown(),
+      intakeApp?.shutdown(),
+      incidentApp?.shutdown(),
+      dispatchServer !== undefined ? shutdownGrpcServer(dispatchServer) : undefined,
+      locationServer !== undefined ? shutdownGrpcServer(locationServer) : undefined,
+    ]);
+  });
+
+  it('enforces unauthenticated 401 and CSRF origin mismatch 403', async () => {
+    const unauthIncidents = await request(gatewayApp).get('/v1/incidents');
+    expect(unauthIncidents.status).toBe(401);
+
+    const unauthNearby = await request(gatewayApp)
+      .post('/v1/maps/nearby')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send({ lat: 37.7749, lng: -122.4194 });
+    expect(unauthNearby.status).toBe(401);
+
+    const badOrigin = await request(gatewayApp)
+      .post('/v1/auth/admin/login')
+      .set('Origin', 'https://evil.example.com')
+      .send({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD });
+    expect(badOrigin.status).toBe(403);
+  });
+
+  it('logs in admin via auth-service, sets HttpOnly cookies, and verifies session via JWKS', async () => {
+    const loginRes = await request(gatewayApp)
+      .post('/v1/auth/admin/login')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD });
+
+    expect(loginRes.status).toBe(200);
+    expect(loginRes.body.user).toEqual({
+      userId: USER_ID,
+      email: ADMIN_EMAIL,
+      role: 'admin',
+      jurisdictionId: JURISDICTION_ID,
+    });
+
+    const setCookies = getSetCookies(loginRes);
+    const jwtHeader = setCookies.find((entry) => entry.startsWith('orbit_admin_jwt=')) ?? '';
+    const refreshHeader =
+      setCookies.find((entry) => entry.startsWith('orbit_admin_refresh=')) ?? '';
+    expect(jwtHeader).toContain('HttpOnly');
+    expect(refreshHeader).toContain('HttpOnly');
+
+    adminCookie = extractCookiePair(setCookies, 'orbit_admin_jwt');
+
+    const sessionRes = await request(gatewayApp)
+      .get('/v1/auth/admin/session')
+      .set('Cookie', adminCookie);
+    expect(sessionRes.status).toBe(200);
+    expect(sessionRes.body.user.userId).toBe(USER_ID);
+  });
+
+  it('creates caller session and ingests Vapi webhook with idempotent deduplication replay', async () => {
+    const sessionRes = await request(gatewayApp)
+      .post('/v1/intake/sessions')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send({
+        jurisdictionId: JURISDICTION_ID,
+        callerPhone: '+14155550199',
+        callerLocation: { lat: 37.7749, lng: -122.4194, address: '100 Main St' },
+      });
+
+    expect(sessionRes.status).toBe(201);
+    expect(typeof sessionRes.body.correlationId).toBe('string');
+    expect(typeof sessionRes.body.trackingToken).toBe('string');
+
+    const payload = {
+      message: {
+        type: 'end-of-call-report',
+        call: {
+          id: 'vapi-call-domain-e2e-001',
+          customer: { number: '+14155550199' },
+          metadata: { correlationId: sessionRes.body.correlationId },
+        },
+        artifact: {
+          transcript: 'There is a kitchen fire at 100 Main St.',
+        },
+      },
+    };
+
+    const firstWebhook = await request(gatewayApp)
+      .post('/v1/intake/webhooks/vapi')
+      .set('x-vapi-secret', VAPI_SECRET)
+      .send(payload);
+    expect(firstWebhook.status).toBe(202);
+    expect(firstWebhook.body.deduplicated).toBe(false);
+    expect(typeof firstWebhook.body.incidentId).toBe('string');
+
+    const replayWebhook = await request(gatewayApp)
+      .post('/v1/intake/webhooks/vapi')
+      .set('x-vapi-secret', VAPI_SECRET)
+      .send(payload);
+    expect(replayWebhook.status).toBe(202);
+    expect(replayWebhook.body.deduplicated).toBe(true);
+    expect(replayWebhook.body.incidentId).toBe(firstWebhook.body.incidentId);
+  });
+
+  it('lists, fetches, approves (with OCC 409 on stale version), rejects, and resolves incidents', async () => {
+    const listRes = await request(gatewayApp).get('/v1/incidents').set('Cookie', adminCookie);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.incidents).toHaveLength(3);
+
+    const getRes = await request(gatewayApp)
+      .get(`/v1/incidents/${APPROVED_INCIDENT_ID}`)
+      .set('Cookie', adminCookie);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.incident.id).toBe(APPROVED_INCIDENT_ID);
+    expect(getRes.body.incident.version).toBe(1);
+
+    const approveRes = await request(gatewayApp)
+      .post(`/v1/incidents/${APPROVED_INCIDENT_ID}/approve`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ expectedVersion: 1, dispatchServices: ['fire'], notes: 'Send Engine 1' });
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.incident.status).toBe('approved');
+    expect(approveRes.body.incident.version).toBe(2);
+
+    const staleApproveRes = await request(gatewayApp)
+      .post(`/v1/incidents/${APPROVED_INCIDENT_ID}/approve`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ expectedVersion: 1, dispatchServices: ['fire'] });
+    expect(staleApproveRes.status).toBe(409);
+
+    const rejectRes = await request(gatewayApp)
+      .post(`/v1/incidents/${REJECT_INCIDENT_ID}/reject`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ expectedVersion: 1, reason: 'Duplicate report' });
+    expect(rejectRes.status).toBe(200);
+    expect(rejectRes.body.incident.status).toBe('rejected');
+    expect(rejectRes.body.incident.version).toBe(2);
+
+    const resolveRes = await request(gatewayApp)
+      .post(`/v1/incidents/${DISPATCHED_INCIDENT_ID}/resolve`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ expectedVersion: 3, notes: 'Cleared on scene' });
+    expect(resolveRes.status).toBe(200);
+    expect(resolveRes.body.incident.status).toBe('resolved');
+    expect(resolveRes.body.incident.version).toBe(4);
+  });
+
+  it('triggers dispatch with Idempotency-Key header and replays idempotently over gRPC', async () => {
+    const idempotencyKey = 'dispatch-e2e-key-001';
+
+    const firstRes = await request(gatewayApp)
+      .post(`/v1/incidents/${APPROVED_INCIDENT_ID}/dispatch`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .set('Idempotency-Key', idempotencyKey)
+      .send({ expectedIncidentVersion: 2, services: ['fire'] });
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.body.dispatchOperationId).toBe('66666666-6666-4666-8666-666666666666');
+    expect(firstRes.body.coverage).toEqual([
+      { serviceType: 'fire', status: 'assigned', assignedUnitId: 'FIRE-01' },
+    ]);
+
+    const replayRes = await request(gatewayApp)
+      .post(`/v1/incidents/${APPROVED_INCIDENT_ID}/dispatch`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .set('Idempotency-Key', idempotencyKey)
+      .send({ expectedIncidentVersion: 2, services: ['fire'] });
+    expect(replayRes.status).toBe(200);
+    expect(replayRes.body).toEqual(firstRes.body);
+
+    expect(dispatchCalls).toHaveLength(2);
+    expect(dispatchCalls[0]).toEqual({
+      incidentId: APPROVED_INCIDENT_ID,
+      idempotencyKey,
+      userId: USER_ID,
+      jurisdictionId: JURISDICTION_ID,
+    });
+  });
+
+  it('handles responder duty, location ingest, route ETA, and POST /v1/maps/nearby over live LocationService gRPC', async () => {
+    const dutyRes = await request(gatewayApp)
+      .post('/v1/responders/me/duty')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({
+        unitId: 'FIRE-01',
+        serviceType: 'fire',
+        status: 'on-duty',
+        phoneNumber: '+14155551234',
+      });
+    expect(dutyRes.status).toBe(200);
+    expect(dutyRes.body.unitId).toBe('FIRE-01');
+    expect(dutyRes.body.status).toBe('on-duty');
+    expect(responderDuty.get('FIRE-01')).toEqual({ status: 'on-duty', serviceType: 'fire' });
+
+    const loc1 = await request(gatewayApp)
+      .post('/v1/responders/me/location')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .set('x-unit-id', 'FIRE-01')
+      .send({
+        lat: 37.7749,
+        lng: -122.4194,
+        accuracy: 5,
+        heading: 90,
+        observedAt: '2026-12-20T00:05:00.000Z',
+        seq: 1,
+      });
+    expect(loc1.status).toBe(202);
+    expect(loc1.body).toEqual({ accepted: true, rejectionReason: '', latestSeq: 1 });
+
+    const staleLoc = await request(gatewayApp)
+      .post('/v1/responders/me/location')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .set('x-unit-id', 'FIRE-01')
+      .send({
+        lat: 37.775,
+        lng: -122.419,
+        observedAt: '2026-12-20T00:04:55.000Z',
+        seq: 1,
+      });
+    expect(staleLoc.status).toBe(202);
+    expect(staleLoc.body).toEqual({
+      accepted: false,
+      rejectionReason: 'stale_sequence',
+      latestSeq: 1,
+    });
+
+    const etaRes = await request(gatewayApp)
+      .post('/v1/maps/eta')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({
+        origin: { lat: 37.7749, lng: -122.4194 },
+        destination: { lat: 37.7555, lng: -122.4045 },
+        incidentId: APPROVED_INCIDENT_ID,
+        unitId: 'FIRE-01',
+      });
+    expect(etaRes.status).toBe(200);
+    expect(etaRes.body).toEqual({
+      durationSeconds: 312,
+      distanceMeters: 2450,
+      encodedPolyline: 'encoded_route_e2e',
+      cached: false,
+      approximate: false,
+    });
+
+    const nearbyRes = await request(gatewayApp)
+      .post('/v1/maps/nearby')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({
+        lat: 37.7749,
+        lng: -122.4194,
+        radiusMeters: 3500,
+        includedTypes: ['hospital'],
+        maxResultCount: 5,
+      });
+    expect(nearbyRes.status).toBe(200);
+    expect(nearbyRes.body).toEqual({
+      places: [
+        {
+          id: 'place-hospital-1',
+          name: 'SF General Hospital',
+          address: '1001 Potrero Ave, San Francisco, CA',
+          lat: 37.7555,
+          lng: -122.4045,
+          types: ['hospital'],
+        },
+      ],
+    });
+    expect(nearbyCalls).toHaveLength(1);
+    expect(nearbyCalls[0]).toEqual({
+      userId: USER_ID,
+      jurisdictionId: JURISDICTION_ID,
+      request: {
+        lat: 37.7749,
+        lng: -122.4194,
+        radiusMeters: 3500,
+        includedTypes: ['hospital'],
+        maxResultCount: 5,
+      },
+    });
+  });
+});
