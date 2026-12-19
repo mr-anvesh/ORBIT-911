@@ -1,0 +1,116 @@
+import { z } from 'zod';
+
+function normalizeHttpOrigin(rawOrigin: string): string | undefined {
+  const trimmed = rawOrigin.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.origin === 'null' || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      return undefined;
+    }
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+const CorsAllowedOriginsSchema = z
+  .string()
+  .default('http://localhost:5173')
+  .transform((raw, ctx): readonly [string, ...string[]] => {
+    const origins = raw
+      .split(',')
+      .map((entry) => normalizeHttpOrigin(entry))
+      .filter((entry): entry is string => entry !== undefined);
+
+    if (origins.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'CORS_ALLOWED_ORIGINS must contain at least one valid http(s) origin',
+      });
+      return z.NEVER;
+    }
+
+    const [first, ...rest] = origins;
+    if (first === undefined) {
+      return z.NEVER;
+    }
+    return [first, ...rest];
+  });
+
+const OptionalNonEmptyStringSchema = z
+  .string()
+  .optional()
+  .transform((val) => {
+    const trimmed = val?.trim();
+    return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
+  });
+
+const GatewayEnvSchema = z.object({
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  CORS_ALLOWED_ORIGINS: CorsAllowedOriginsSchema,
+  REDIS_URL: OptionalNonEmptyStringSchema,
+  AUTH_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50051'),
+  INTAKE_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50052'),
+  INCIDENT_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50053'),
+  DISPATCH_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50054'),
+  LOCATION_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50055'),
+  JWT_ISSUER: z.string().trim().min(1).default('https://auth.orbit.local'),
+  JWT_AUDIENCE: z.string().trim().min(1).default('orbit-gateway'),
+  GRPC_DEFAULT_DEADLINE_MS: z.coerce.number().int().positive().default(1500),
+  RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
+  VAPI_WEBHOOK_SECRET: OptionalNonEmptyStringSchema,
+});
+
+export interface GatewayConfig {
+  readonly port: number;
+  readonly nodeEnv: 'development' | 'test' | 'production';
+  readonly cookieSecure: boolean;
+  readonly corsAllowedOrigins: readonly [string, ...string[]];
+  readonly redisUrl?: string;
+  readonly authServiceAddr: string;
+  readonly intakeServiceAddr: string;
+  readonly incidentServiceAddr: string;
+  readonly dispatchServiceAddr: string;
+  readonly locationServiceAddr: string;
+  readonly jwtIssuer: string;
+  readonly jwtAudience: string;
+  readonly grpcDefaultDeadlineMs: number;
+  readonly rateLimitMaxRequests: number;
+  readonly rateLimitWindowMs: number;
+  readonly vapiWebhookSecret?: string;
+}
+
+/**
+ * Parses and validates Gateway environment configuration once via Zod at startup.
+ */
+export function loadGatewayConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): GatewayConfig {
+  const parsed = GatewayEnvSchema.parse(env);
+
+  return Object.freeze({
+    port: parsed.PORT,
+    nodeEnv: parsed.NODE_ENV,
+    cookieSecure: parsed.NODE_ENV === 'production',
+    corsAllowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
+    ...(parsed.REDIS_URL !== undefined ? { redisUrl: parsed.REDIS_URL } : {}),
+    authServiceAddr: parsed.AUTH_SERVICE_ADDR,
+    intakeServiceAddr: parsed.INTAKE_SERVICE_ADDR,
+    incidentServiceAddr: parsed.INCIDENT_SERVICE_ADDR,
+    dispatchServiceAddr: parsed.DISPATCH_SERVICE_ADDR,
+    locationServiceAddr: parsed.LOCATION_SERVICE_ADDR,
+    jwtIssuer: parsed.JWT_ISSUER,
+    jwtAudience: parsed.JWT_AUDIENCE,
+    grpcDefaultDeadlineMs: parsed.GRPC_DEFAULT_DEADLINE_MS,
+    rateLimitMaxRequests: parsed.RATE_LIMIT_MAX_REQUESTS,
+    rateLimitWindowMs: parsed.RATE_LIMIT_WINDOW_MS,
+    ...(parsed.VAPI_WEBHOOK_SECRET !== undefined
+      ? { vapiWebhookSecret: parsed.VAPI_WEBHOOK_SECRET }
+      : {}),
+  });
+}
