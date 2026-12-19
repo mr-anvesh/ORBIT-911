@@ -10,7 +10,7 @@ async function startServer(): Promise<void> {
   const config = loadGatewayConfig();
   const logger = createLogger({ service: 'orbit-gateway' });
   const metrics = createServiceMetrics('orbit-gateway', { collectDefaultMetrics: true });
-  const clients = createGatewayGrpcClients(config);
+  const clients = createGatewayGrpcClients(config, { connectPhase2Services: true });
 
   let redis: OrbitRedisClient | undefined;
   if (config.redisUrl !== undefined) {

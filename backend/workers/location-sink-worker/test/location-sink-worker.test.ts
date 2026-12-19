@@ -20,7 +20,7 @@ const JURISDICTION_ID = '33333333-3333-4333-8333-333333333333';
 
 function makeConfig(overrides: Partial<LocationSinkConfig> = {}): LocationSinkConfig {
   return {
-    streamName: 'orbit:location:ingest',
+    streamName: 'orbit:stream:location_ingest',
     consumerGroup: 'location-sink',
     consumerName: 'test-consumer-1',
     batchSize: 100,
@@ -55,7 +55,7 @@ function makeSilentLogger() {
 describe('loadLocationSinkConfig', () => {
   it('applies documented defaults when env vars are omitted', () => {
     const config = loadLocationSinkConfig({});
-    expect(config.streamName).toBe('orbit:location:ingest');
+    expect(config.streamName).toBe('orbit:stream:location_ingest');
     expect(config.consumerGroup).toBe('location-sink');
     expect(config.consumerName.length).toBeGreaterThan(0);
     expect(config.batchSize).toBe(100);
@@ -280,7 +280,7 @@ describe('RedisLocationStreamConsumer', () => {
     const xack = vi.fn(async () => 2);
     const xreadgroup = vi.fn(async () => [
       [
-        'orbit:location:ingest',
+        'orbit:stream:location_ingest',
         [
           [
             '100-0',
@@ -305,7 +305,7 @@ describe('RedisLocationStreamConsumer', () => {
     const redisClient: LocationStreamRedisClient = { xgroup, xreadgroup, xack };
     const consumer = new RedisLocationStreamConsumer({
       client: redisClient,
-      streamName: 'orbit:location:ingest',
+      streamName: 'orbit:stream:location_ingest',
       consumerGroup: 'location-sink',
       consumerName: 'worker-a',
     });
@@ -314,7 +314,7 @@ describe('RedisLocationStreamConsumer', () => {
     expect(groupResult).toEqual({ created: true });
     expect(xgroup).toHaveBeenCalledWith(
       'CREATE',
-      'orbit:location:ingest',
+      'orbit:stream:location_ingest',
       'location-sink',
       '0',
       'MKSTREAM'
@@ -331,7 +331,12 @@ describe('RedisLocationStreamConsumer', () => {
 
     const acked = await consumer.acknowledgeStreamEntries(['100-0', '101-0']);
     expect(acked).toBe(2);
-    expect(xack).toHaveBeenCalledWith('orbit:location:ingest', 'location-sink', '100-0', '101-0');
+    expect(xack).toHaveBeenCalledWith(
+      'orbit:stream:location_ingest',
+      'location-sink',
+      '100-0',
+      '101-0'
+    );
   });
 });
 

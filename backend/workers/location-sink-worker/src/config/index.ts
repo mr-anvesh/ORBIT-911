@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { LOCATION_INGEST_STREAM_KEY } from '@orbit/redis';
 import { z } from 'zod';
 
 const optionalNonEmptyString = z.preprocess(
@@ -7,7 +8,7 @@ const optionalNonEmptyString = z.preprocess(
 );
 
 const LocationSinkEnvSchema = z.object({
-  STREAM_NAME: z.string().trim().min(1).default('orbit:location:ingest'),
+  STREAM_NAME: z.string().trim().min(1).default(LOCATION_INGEST_STREAM_KEY),
   CONSUMER_GROUP: z.string().trim().min(1).default('location-sink'),
   CONSUMER_NAME: optionalNonEmptyString,
   BATCH_SIZE: z.coerce.number().int().min(1).max(10_000).default(100),
