@@ -1,5 +1,6 @@
 import { Writable } from 'node:stream';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createGrpcClaimsMetadata } from '@orbit/auth-middleware';
 import {
   DispatchAcknowledgedEventV1Schema,
   DispatchAttemptRequestedEventV1Schema,
@@ -11,12 +12,15 @@ import {
   parseJurisdictionId,
   parseResponderId,
   parseUnitId,
+  parseUserId,
+  type JurisdictionId,
+  type UserId,
+  type UserRole,
 } from '@orbit/contracts';
 import { createLogger } from '@orbit/observability';
 import {
   GrpcStatus,
   Metadata,
-  ORBIT_METADATA_KEYS,
   Server,
   ServerCredentials,
   credentials,
@@ -50,6 +54,24 @@ const UNIT_1_ID = parseUnitId('POLICE-01');
 const UNIT_2_ID = parseUnitId('POLICE-02');
 const PHONE_1 = parseE164Phone('+14155550101');
 const PHONE_2 = parseE164Phone('+14155550102');
+const DISPATCHER_USER_ID = parseUserId('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+const RESPONDER_USER_ID = parseUserId('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+
+function makeAuthMetadata(options?: {
+  readonly userId?: UserId;
+  readonly role?: UserRole;
+  readonly jurisdictionId?: JurisdictionId;
+  readonly correlationId?: string;
+}): Metadata {
+  return createGrpcClaimsMetadata(
+    {
+      userId: options?.userId ?? DISPATCHER_USER_ID,
+      userRole: options?.role ?? 'dispatcher',
+      jurisdictionId: options?.jurisdictionId ?? JURISDICTION_ID,
+    },
+    options?.correlationId ?? 'corr-dispatch-test-001'
+  );
+}
 
 function unaryCall<TReq, TRes>(
   fn: (
@@ -329,21 +351,30 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
       seedStandardScenario(ctx.repo);
       ctx.finder.setCandidates([makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1)]);
 
+      const operatorMetadata = makeAuthMetadata();
       const [resA, resB] = await Promise.all([
-        unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-          incidentId: INCIDENT_A_ID,
-          services: ['police'],
-          expectedIncidentVersion: 1,
-          idempotencyKey: 'race-dispatch-a-001',
-          jurisdictionId: JURISDICTION_ID,
-        }),
-        unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-          incidentId: INCIDENT_B_ID,
-          services: ['police'],
-          expectedIncidentVersion: 1,
-          idempotencyKey: 'race-dispatch-b-001',
-          jurisdictionId: JURISDICTION_ID,
-        }),
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_A_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'race-dispatch-a-001',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          operatorMetadata
+        ),
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_B_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'race-dispatch-b-001',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          operatorMetadata
+        ),
       ]);
 
       const statuses = [resA.coverage[0]?.status, resB.coverage[0]?.status].sort();
@@ -373,8 +404,7 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
       seedStandardScenario(ctx.repo);
       ctx.finder.setCandidates([makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1)]);
 
-      const metadata = new Metadata();
-      metadata.set(ORBIT_METADATA_KEYS.correlationId, 'corr-dispatch-idem-1');
+      const metadata = makeAuthMetadata({ correlationId: 'corr-dispatch-idem-1' });
 
       const req: dispatchV1.TriggerDispatchRequest = {
         incidentId: INCIDENT_A_ID,
@@ -396,10 +426,14 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
 
       // Reusing same idempotencyKey on a different incident fails with ALREADY_EXISTS
       await expect(
-        unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-          ...req,
-          incidentId: INCIDENT_B_ID,
-        })
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            ...req,
+            incidentId: INCIDENT_B_ID,
+          },
+          metadata
+        )
       ).rejects.toMatchObject({
         code: GrpcStatus.ALREADY_EXISTS,
       });
@@ -413,15 +447,21 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
     try {
       seedStandardScenario(ctx.repo);
 
+      const operatorMetadata = makeAuthMetadata();
+
       // First reserve UNIT_1 for INCIDENT_A
       ctx.finder.setCandidates([makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1)]);
-      const first = await unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-        incidentId: INCIDENT_A_ID,
-        services: ['police'],
-        expectedIncidentVersion: 1,
-        idempotencyKey: 'fallback-dispatch-a-001',
-        jurisdictionId: JURISDICTION_ID,
-      });
+      const first = await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_A_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'fallback-dispatch-a-001',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        operatorMetadata
+      );
       expect(first.coverage).toEqual([
         { serviceType: 'police', status: 'reserved', assignedUnitId: UNIT_1_ID },
       ]);
@@ -432,13 +472,17 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
         makeCandidate(RESPONDER_2_ID, UNIT_2_ID, PHONE_2, 'police', 800),
       ]);
 
-      const second = await unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-        incidentId: INCIDENT_B_ID,
-        services: ['police'],
-        expectedIncidentVersion: 1,
-        idempotencyKey: 'fallback-dispatch-b-001',
-        jurisdictionId: JURISDICTION_ID,
-      });
+      const second = await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_B_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'fallback-dispatch-b-001',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        operatorMetadata
+      );
       expect(second.coverage).toEqual([
         { serviceType: 'police', status: 'reserved', assignedUnitId: UNIT_2_ID },
       ]);
@@ -454,13 +498,17 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
       seedStandardScenario(ctx.repo);
       ctx.finder.setCandidates([]);
 
-      const response = await unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-        incidentId: INCIDENT_A_ID,
-        services: [],
-        expectedIncidentVersion: 1,
-        idempotencyKey: 'empty-candidates-key-1',
-        jurisdictionId: JURISDICTION_ID,
-      });
+      const response = await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_A_ID,
+          services: [],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'empty-candidates-key-1',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        makeAuthMetadata()
+      );
 
       expect(ctx.finder.calls).toHaveLength(1);
       expect(ctx.finder.calls[0]?.serviceType).toBe('police');
@@ -479,24 +527,42 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
       seedStandardScenario(ctx.repo);
       ctx.finder.setCandidates([makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1)]);
 
-      const beforeDispatch = await unaryCall(ctx.client.getActiveAssignment.bind(ctx.client), {
-        responderId: RESPONDER_1_ID,
-        unitId: UNIT_1_ID,
+      const operatorMetadata = makeAuthMetadata();
+      const responderMetadata = makeAuthMetadata({
+        userId: RESPONDER_USER_ID,
+        role: 'responder',
       });
+
+      const beforeDispatch = await unaryCall(
+        ctx.client.getActiveAssignment.bind(ctx.client),
+        {
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+        },
+        responderMetadata
+      );
       expect(beforeDispatch.hasActive).toBe(false);
 
-      await unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-        incidentId: INCIDENT_A_ID,
-        services: ['police'],
-        expectedIncidentVersion: 1,
-        idempotencyKey: 'ack-flow-dispatch-001',
-        jurisdictionId: JURISDICTION_ID,
-      });
+      await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_A_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'ack-flow-dispatch-001',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        operatorMetadata
+      );
 
-      const active = await unaryCall(ctx.client.getActiveAssignment.bind(ctx.client), {
-        responderId: RESPONDER_1_ID,
-        unitId: UNIT_1_ID,
-      });
+      const active = await unaryCall(
+        ctx.client.getActiveAssignment.bind(ctx.client),
+        {
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+        },
+        responderMetadata
+      );
       expect(active.hasActive).toBe(true);
       expect(active.assignment?.incidentId).toBe(INCIDENT_A_ID);
       expect(active.assignment?.incidentLat).toBe(37.7749);
@@ -509,38 +575,50 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
 
       // Wrong responderId -> PERMISSION_DENIED
       await expect(
-        unaryCall(ctx.client.acknowledgeAssignment.bind(ctx.client), {
-          assignmentId,
-          responderId: RESPONDER_2_ID,
-          unitId: UNIT_1_ID,
-          status: 'acknowledged',
-          acknowledgedAt: '2026-12-20T00:00:10.000Z',
-        })
+        unaryCall(
+          ctx.client.acknowledgeAssignment.bind(ctx.client),
+          {
+            assignmentId,
+            responderId: RESPONDER_2_ID,
+            unitId: UNIT_1_ID,
+            status: 'acknowledged',
+            acknowledgedAt: '2026-12-20T00:00:10.000Z',
+          },
+          responderMetadata
+        )
       ).rejects.toMatchObject({
         code: GrpcStatus.PERMISSION_DENIED,
       });
 
       // Wrong unitId -> PERMISSION_DENIED
       await expect(
-        unaryCall(ctx.client.acknowledgeAssignment.bind(ctx.client), {
-          assignmentId,
-          responderId: RESPONDER_1_ID,
-          unitId: UNIT_2_ID,
-          status: 'acknowledged',
-          acknowledgedAt: '2026-12-20T00:00:10.000Z',
-        })
+        unaryCall(
+          ctx.client.acknowledgeAssignment.bind(ctx.client),
+          {
+            assignmentId,
+            responderId: RESPONDER_1_ID,
+            unitId: UNIT_2_ID,
+            status: 'acknowledged',
+            acknowledgedAt: '2026-12-20T00:00:10.000Z',
+          },
+          responderMetadata
+        )
       ).rejects.toMatchObject({
         code: GrpcStatus.PERMISSION_DENIED,
       });
 
       // Valid acknowledgement
-      const ackRes = await unaryCall(ctx.client.acknowledgeAssignment.bind(ctx.client), {
-        assignmentId,
-        responderId: RESPONDER_1_ID,
-        unitId: UNIT_1_ID,
-        status: 'acknowledged',
-        acknowledgedAt: '2026-12-20T00:00:10.000Z',
-      });
+      const ackRes = await unaryCall(
+        ctx.client.acknowledgeAssignment.bind(ctx.client),
+        {
+          assignmentId,
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+          status: 'acknowledged',
+          acknowledgedAt: '2026-12-20T00:00:10.000Z',
+        },
+        responderMetadata
+      );
       expect(ackRes.assignment?.status).toBe('acknowledged');
 
       const outboxEvents = ctx.repo.getOutboxEvents();
@@ -552,30 +630,42 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
 
       // Re-acknowledging (acknowledged -> acknowledged) is invalid transition -> ALREADY_EXISTS
       await expect(
-        unaryCall(ctx.client.acknowledgeAssignment.bind(ctx.client), {
-          assignmentId,
-          responderId: RESPONDER_1_ID,
-          unitId: UNIT_1_ID,
-          status: 'acknowledged',
-          acknowledgedAt: '2026-12-20T00:00:15.000Z',
-        })
+        unaryCall(
+          ctx.client.acknowledgeAssignment.bind(ctx.client),
+          {
+            assignmentId,
+            responderId: RESPONDER_1_ID,
+            unitId: UNIT_1_ID,
+            status: 'acknowledged',
+            acknowledgedAt: '2026-12-20T00:00:15.000Z',
+          },
+          responderMetadata
+        )
       ).rejects.toMatchObject({
         code: GrpcStatus.ALREADY_EXISTS,
       });
 
       // Complete releases assignment so unit has no active assignment
-      await unaryCall(ctx.client.acknowledgeAssignment.bind(ctx.client), {
-        assignmentId,
-        responderId: RESPONDER_1_ID,
-        unitId: UNIT_1_ID,
-        status: 'completed',
-        acknowledgedAt: '2026-12-20T00:10:00.000Z',
-      });
+      await unaryCall(
+        ctx.client.acknowledgeAssignment.bind(ctx.client),
+        {
+          assignmentId,
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+          status: 'completed',
+          acknowledgedAt: '2026-12-20T00:10:00.000Z',
+        },
+        responderMetadata
+      );
 
-      const afterComplete = await unaryCall(ctx.client.getActiveAssignment.bind(ctx.client), {
-        responderId: RESPONDER_1_ID,
-        unitId: UNIT_1_ID,
-      });
+      const afterComplete = await unaryCall(
+        ctx.client.getActiveAssignment.bind(ctx.client),
+        {
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+        },
+        responderMetadata
+      );
       expect(afterComplete.hasActive).toBe(false);
     } finally {
       await ctx.close();
@@ -587,26 +677,36 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
     try {
       seedStandardScenario(ctx.repo);
 
+      const operatorMetadata = makeAuthMetadata();
+
       await expect(
-        unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-          incidentId: INCIDENT_A_ID,
-          services: ['police'],
-          expectedIncidentVersion: 99,
-          idempotencyKey: 'version-conflict-key-1',
-          jurisdictionId: JURISDICTION_ID,
-        })
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_A_ID,
+            services: ['police'],
+            expectedIncidentVersion: 99,
+            idempotencyKey: 'version-conflict-key-1',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          operatorMetadata
+        )
       ).rejects.toMatchObject({
         code: GrpcStatus.ABORTED,
       });
 
       await expect(
-        unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-          incidentId: INCIDENT_A_ID,
-          services: ['police'],
-          expectedIncidentVersion: 1,
-          idempotencyKey: 'wrong-jurisdiction-key-1',
-          jurisdictionId: OTHER_JURISDICTION_ID,
-        })
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_A_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'wrong-jurisdiction-key-1',
+            jurisdictionId: OTHER_JURISDICTION_ID,
+          },
+          makeAuthMetadata({ jurisdictionId: OTHER_JURISDICTION_ID })
+        )
       ).rejects.toMatchObject({
         code: GrpcStatus.NOT_FOUND,
       });
@@ -623,16 +723,130 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
       });
 
       await expect(
-        unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
-          incidentId: INCIDENT_B_ID,
-          services: ['police'],
-          expectedIncidentVersion: 1,
-          idempotencyKey: 'unapproved-dispatch-key-1',
-          jurisdictionId: JURISDICTION_ID,
-        })
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_B_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'unapproved-dispatch-key-1',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          operatorMetadata
+        )
       ).rejects.toMatchObject({
         code: GrpcStatus.FAILED_PRECONDITION,
       });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('enforces gRPC caller claims, RBAC roles, and jurisdiction match on TriggerDispatch while keeping Health unauthenticated', async () => {
+    const ctx = await withIsolatedApp();
+    try {
+      seedStandardScenario(ctx.repo);
+      ctx.finder.setCandidates([makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1)]);
+
+      const healthRes = await unaryCall(ctx.health.check.bind(ctx.health), {
+        service: 'orbit.dispatch.v1.DispatchService',
+      });
+      expect(healthRes.status).toBe(healthV1.HealthCheckResponse_ServingStatus.SERVING);
+
+      // Missing auth metadata -> UNAUTHENTICATED on all DispatchService RPCs
+      await expect(
+        unaryCall(ctx.client.triggerDispatch.bind(ctx.client), {
+          incidentId: INCIDENT_A_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'unauth-trigger-001',
+          jurisdictionId: JURISDICTION_ID,
+        })
+      ).rejects.toMatchObject({
+        code: GrpcStatus.UNAUTHENTICATED,
+      });
+
+      await expect(
+        unaryCall(ctx.client.acknowledgeAssignment.bind(ctx.client), {
+          assignmentId: parseAssignmentId('66666666-6666-4666-8666-666666666666'),
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+          status: 'acknowledged',
+          acknowledgedAt: '2026-12-20T00:00:10.000Z',
+        })
+      ).rejects.toMatchObject({
+        code: GrpcStatus.UNAUTHENTICATED,
+      });
+
+      await expect(
+        unaryCall(ctx.client.getActiveAssignment.bind(ctx.client), {
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+        })
+      ).rejects.toMatchObject({
+        code: GrpcStatus.UNAUTHENTICATED,
+      });
+
+      // Responder cannot call TriggerDispatch -> PERMISSION_DENIED
+      await expect(
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_A_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'responder-trigger-denied-001',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          makeAuthMetadata({ userId: RESPONDER_USER_ID, role: 'responder' })
+        )
+      ).rejects.toMatchObject({
+        code: GrpcStatus.PERMISSION_DENIED,
+      });
+
+      // Cross-jurisdiction TriggerDispatch -> PERMISSION_DENIED
+      await expect(
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_A_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'cross-jur-trigger-denied-001',
+            jurisdictionId: OTHER_JURISDICTION_ID,
+          },
+          makeAuthMetadata({ role: 'dispatcher', jurisdictionId: JURISDICTION_ID })
+        )
+      ).rejects.toMatchObject({
+        code: GrpcStatus.PERMISSION_DENIED,
+      });
+
+      // Supervisor in matching jurisdiction succeeds on TriggerDispatch
+      const supervisorDispatch = await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_A_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'supervisor-trigger-ok-001',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        makeAuthMetadata({ role: 'supervisor', jurisdictionId: JURISDICTION_ID })
+      );
+      expect(supervisorDispatch.coverage).toEqual([
+        { serviceType: 'police', status: 'reserved', assignedUnitId: UNIT_1_ID },
+      ]);
+
+      // Admin can also call GetActiveAssignment
+      const adminActive = await unaryCall(
+        ctx.client.getActiveAssignment.bind(ctx.client),
+        {
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_1_ID,
+        },
+        makeAuthMetadata({ role: 'admin', jurisdictionId: JURISDICTION_ID })
+      );
+      expect(adminActive.hasActive).toBe(true);
     } finally {
       await ctx.close();
     }

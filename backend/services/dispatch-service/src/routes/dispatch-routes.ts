@@ -1,10 +1,25 @@
+import { requireGrpcClaims } from '@orbit/auth-middleware';
+import type { UserRole } from '@orbit/contracts';
 import type { Logger, ServiceMetrics } from '@orbit/observability';
-import { dispatchV1, healthV1, type Server } from '@orbit/proto';
+import { GrpcStatus, createGrpcError, dispatchV1, healthV1, type Server } from '@orbit/proto';
 import type { DispatchController } from '../controllers/dispatch-controller.js';
 import { wrapUnaryHandler } from '../middleware/grpc-error-mapper.js';
 
 export const DISPATCH_SERVICE_NAME = 'orbit.dispatch.v1.DispatchService';
 export const HEALTH_SERVICE_NAME = 'grpc.health.v1.Health';
+
+export const DISPATCH_OPERATOR_ROLES: readonly UserRole[] = [
+  'admin',
+  'dispatcher',
+  'supervisor',
+] as const;
+
+export const DISPATCH_ACCESS_ROLES: readonly UserRole[] = [
+  'responder',
+  'admin',
+  'dispatcher',
+  'supervisor',
+] as const;
 
 export interface RegisterDispatchRoutesOptions {
   readonly server: Server;
@@ -38,15 +53,34 @@ export function registerDispatchRoutes(options: RegisterDispatchRoutesOptions): 
   const dispatchHandlers: dispatchV1.DispatchServiceServer = {
     triggerDispatch: wrapUnaryHandler(
       { serviceName: DISPATCH_SERVICE_NAME, methodName: 'TriggerDispatch', logger, metrics },
-      (call, ctx) => controller.triggerDispatch(call.request, ctx.correlationId)
+      async (call, ctx) => {
+        const claims = requireGrpcClaims(call.metadata, DISPATCH_OPERATOR_ROLES);
+        const requestedJurisdictionId = call.request.jurisdictionId.trim();
+        if (
+          requestedJurisdictionId.length > 0 &&
+          requestedJurisdictionId !== claims.jurisdictionId
+        ) {
+          throw createGrpcError(
+            GrpcStatus.PERMISSION_DENIED,
+            `Caller jurisdiction '${claims.jurisdictionId}' does not match request jurisdiction '${requestedJurisdictionId}'`
+          );
+        }
+        return controller.triggerDispatch(call.request, ctx.correlationId);
+      }
     ),
     acknowledgeAssignment: wrapUnaryHandler(
       { serviceName: DISPATCH_SERVICE_NAME, methodName: 'AcknowledgeAssignment', logger, metrics },
-      (call, ctx) => controller.acknowledgeAssignment(call.request, ctx.correlationId)
+      async (call, ctx) => {
+        requireGrpcClaims(call.metadata, DISPATCH_ACCESS_ROLES);
+        return controller.acknowledgeAssignment(call.request, ctx.correlationId);
+      }
     ),
     getActiveAssignment: wrapUnaryHandler(
       { serviceName: DISPATCH_SERVICE_NAME, methodName: 'GetActiveAssignment', logger, metrics },
-      (call) => controller.getActiveAssignment(call.request)
+      async (call) => {
+        requireGrpcClaims(call.metadata, DISPATCH_ACCESS_ROLES);
+        return controller.getActiveAssignment(call.request);
+      }
     ),
   };
 
