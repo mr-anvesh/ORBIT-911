@@ -1,7 +1,9 @@
-import type { SendMessageCommand } from '@aws-sdk/client-sqs';
 import { describe, expect, it, vi } from 'vitest';
+import { getTargetQueueForEvent, SQS_QUEUE_NAMES } from '@orbit/contracts';
+import type { SqsBatchSender } from '@orbit/messaging';
 import { createLogger } from '@orbit/observability';
 import {
+  DispatchEscalationRequestedEventV1Schema,
   ESCALATION_AUDIT_ACTION,
   ESCALATION_EVENT_TYPE,
   InMemoryEscalationRepository,
@@ -9,12 +11,11 @@ import {
   SqsEscalationPublisher,
   createEscalationWorker,
   loadEscalationWorkerConfig,
-  type EscalationEventPayload,
+  type DispatchEscalationRequestedEventV1,
   type EscalationPrismaAttemptRow,
   type EscalationPrismaClient,
   type EscalationPrismaTx,
   type EscalationPublisher,
-  type SqsMessageSender,
 } from '../src/app.js';
 
 const NOW = new Date('2026-12-20T10:00:00.000Z');
@@ -32,9 +33,9 @@ const ATTEMPT_3_ID = '77777777-7777-4777-8777-777777777777';
 
 function createRecordingPublisher(): {
   readonly publisher: EscalationPublisher;
-  readonly events: EscalationEventPayload[];
+  readonly events: DispatchEscalationRequestedEventV1[];
 } {
-  const events: EscalationEventPayload[] = [];
+  const events: DispatchEscalationRequestedEventV1[] = [];
   return {
     events,
     publisher: {
@@ -52,12 +53,14 @@ function seedActiveAssignment(
     readonly id?: string;
     readonly status?: string;
     readonly releasedAt?: Date | null;
+    readonly unitId?: string;
   } = {}
 ): void {
   repository.seedAssignment({
     id: overrides.id ?? ASSIGNMENT_ID,
     incidentId: INCIDENT_ID,
     responderId: RESPONDER_ID,
+    unitId: overrides.unitId ?? 'AMB-101',
     jurisdictionId: JURISDICTION_ID,
     correlationId: 'corr-esc-001',
     serviceType: 'ambulance',
@@ -167,17 +170,30 @@ describe('@orbit/escalation-worker', () => {
     expect(outboxEvents[0]?.eventType).toBe(ESCALATION_EVENT_TYPE);
 
     expect(events).toHaveLength(1);
+    const parsed = DispatchEscalationRequestedEventV1Schema.safeParse(events[0]);
+    expect(parsed.success).toBe(true);
     expect(events[0]).toMatchObject({
+      schemaVersion: 1,
       eventType: ESCALATION_EVENT_TYPE,
-      incidentId: INCIDENT_ID,
-      assignmentId: ASSIGNMENT_ID,
-      attemptId: ATTEMPT_1_ID,
-      nextAttemptStatus: 'no_response',
-      escalationReason: 'no_response_timeout',
-      attemptCount: 1,
-      maxAssignmentAttempts: 3,
-      supervisorAttentionRequired: false,
-      releaseAssignment: true,
+      correlationId: 'corr-esc-001',
+      jurisdictionId: JURISDICTION_ID,
+      occurredAt: NOW.toISOString(),
+      payload: {
+        incidentId: INCIDENT_ID,
+        assignmentId: ASSIGNMENT_ID,
+        attemptId: ATTEMPT_1_ID,
+        responderId: RESPONDER_ID,
+        unitId: 'AMB-101',
+        serviceType: 'ambulance',
+        previousAttemptStatus: 'ringing',
+        nextAttemptStatus: 'no_response',
+        reason: 'no_response_timeout',
+        attemptCount: 1,
+        supervisorAttentionRequired: false,
+        assignmentReleased: true,
+        deadlineAt: PAST_DEADLINE.toISOString(),
+        escalatedAt: NOW.toISOString(),
+      },
     });
   });
 
@@ -199,7 +215,7 @@ describe('@orbit/escalation-worker', () => {
     expect(result.escalated).toBe(1);
     expect(repository.getAttempt(ATTEMPT_1_ID)?.status).toBe('no_response');
     expect(repository.getAssignment(ASSIGNMENT_ID)?.releasedAt).toEqual(NOW);
-    expect(events[0]?.escalationReason).toBe('pending_attempt_timeout');
+    expect(events[0]?.payload.reason).toBe('pending_attempt_timeout');
   });
 
   it('ignores expired attempts whose parent assignment is already acknowledged or released, or deadline is in future', async () => {
@@ -340,7 +356,7 @@ describe('@orbit/escalation-worker', () => {
       NOW
     );
     expect(events).toHaveLength(2);
-    expect(events.map((e) => e.escalationReason).sort()).toEqual([
+    expect(events.map((e) => e.payload.reason).sort()).toEqual([
       'calling_attempt_timeout',
       'unknown_attempt_timeout',
     ]);
@@ -409,8 +425,8 @@ describe('@orbit/escalation-worker', () => {
     expect(result.escalated).toBe(1);
     expect(result.supervisorEscalated).toBe(1);
     expect(events).toHaveLength(1);
-    expect(events[0]?.attemptCount).toBe(3);
-    expect(events[0]?.supervisorAttentionRequired).toBe(true);
+    expect(events[0]?.payload.attemptCount).toBe(3);
+    expect(events[0]?.payload.supervisorAttentionRequired).toBe(true);
   });
 
   it('is idempotent when runOnce is called repeatedly on already escalated attempts', async () => {
@@ -437,12 +453,17 @@ describe('@orbit/escalation-worker', () => {
     expect(repository.getOutboxEvents()).toHaveLength(1);
   });
 
-  it('SqsEscalationPublisher sends validated payload to emergency-escalation queue with correlation attribute', async () => {
-    const sentCommands: SendMessageCommand[] = [];
-    const client: SqsMessageSender = {
+  it('SqsEscalationPublisher routes DispatchEscalationRequestedEventV1 via SqsBatchPublisher to emergency-escalation', async () => {
+    const sentCommands: Parameters<SqsBatchSender['send']>[0][] = [];
+    const client: SqsBatchSender = {
       send: async (command) => {
         sentCommands.push(command);
-        return { MessageId: 'sqs-msg-1', $metadata: {} };
+        const id = command.input.Entries?.[0]?.Id ?? '';
+        return {
+          Successful: [{ Id: id, MessageId: 'sqs-msg-1', MD5OfMessageBody: 'md5' }],
+          Failed: [],
+          $metadata: {},
+        };
       },
     };
 
@@ -451,38 +472,93 @@ describe('@orbit/escalation-worker', () => {
       'http://localhost:9324/000000000000'
     );
 
-    const payload: EscalationEventPayload = {
+    const event: DispatchEscalationRequestedEventV1 = {
       eventId: '88888888-8888-4888-8888-888888888888',
       eventType: ESCALATION_EVENT_TYPE,
       schemaVersion: 1,
       occurredAt: NOW.toISOString(),
       correlationId: 'corr-sqs-1',
       jurisdictionId: JURISDICTION_ID,
-      incidentId: INCIDENT_ID,
-      assignmentId: ASSIGNMENT_ID,
-      attemptId: ATTEMPT_1_ID,
-      responderId: RESPONDER_ID,
-      serviceType: 'fire',
-      attemptStatus: 'ringing',
-      nextAttemptStatus: 'no_response',
-      escalationReason: 'no_response_timeout',
-      attemptCount: 2,
-      maxAssignmentAttempts: 3,
-      supervisorAttentionRequired: false,
-      releaseAssignment: true,
+      payload: {
+        incidentId: INCIDENT_ID,
+        assignmentId: ASSIGNMENT_ID,
+        attemptId: ATTEMPT_1_ID,
+        responderId: RESPONDER_ID,
+        unitId: 'FIRE-201',
+        serviceType: 'fire',
+        previousAttemptStatus: 'ringing',
+        nextAttemptStatus: 'no_response',
+        reason: 'no_response_timeout',
+        attemptCount: 2,
+        supervisorAttentionRequired: false,
+        assignmentReleased: true,
+        deadlineAt: PAST_DEADLINE.toISOString(),
+        escalatedAt: NOW.toISOString(),
+      },
     };
 
-    const res = await publisher.publishEscalation(payload);
+    expect(DispatchEscalationRequestedEventV1Schema.safeParse(event).success).toBe(true);
+    expect(getTargetQueueForEvent(event)).toBe(SQS_QUEUE_NAMES.EMERGENCY_ESCALATION);
+
+    const res = await publisher.publishEscalation(event);
 
     expect(res.messageId).toBe('sqs-msg-1');
     expect(sentCommands).toHaveLength(1);
     expect(sentCommands[0]?.input.QueueUrl).toBe(
       'http://localhost:9324/000000000000/emergency-escalation'
     );
-    expect(sentCommands[0]?.input.MessageAttributes?.['x-correlation-id']?.StringValue).toBe(
-      'corr-sqs-1'
-    );
-    expect(JSON.parse(sentCommands[0]?.input.MessageBody ?? '{}')).toEqual(payload);
+    const entry = sentCommands[0]?.input.Entries?.[0];
+    expect(entry?.Id).toBe(event.eventId);
+    expect(entry?.MessageAttributes?.['x-correlation-id']?.StringValue).toBe('corr-sqs-1');
+    expect(JSON.parse(entry?.MessageBody ?? '{}')).toEqual(event);
+  });
+
+  it('SqsEscalationPublisher surfaces batch publish failures as errors', async () => {
+    const publisher = new SqsEscalationPublisher({
+      publisher: {
+        publishBatch: async () => ({
+          succeeded: [],
+          failed: [
+            {
+              id: '88888888-8888-4888-8888-888888888888',
+              queue: SQS_QUEUE_NAMES.EMERGENCY_ESCALATION,
+              code: 'SQS_DOWN',
+              message: 'queue unavailable',
+              senderFault: false,
+            },
+          ],
+          succeededIds: [],
+          failedIds: ['88888888-8888-4888-8888-888888888888'],
+        }),
+      },
+    });
+
+    const event: DispatchEscalationRequestedEventV1 = {
+      eventId: '88888888-8888-4888-8888-888888888888',
+      eventType: ESCALATION_EVENT_TYPE,
+      schemaVersion: 1,
+      occurredAt: NOW.toISOString(),
+      correlationId: 'corr-sqs-err',
+      jurisdictionId: JURISDICTION_ID,
+      payload: {
+        incidentId: INCIDENT_ID,
+        assignmentId: ASSIGNMENT_ID,
+        attemptId: ATTEMPT_1_ID,
+        responderId: RESPONDER_ID,
+        unitId: 'FIRE-201',
+        serviceType: 'fire',
+        previousAttemptStatus: 'ringing',
+        nextAttemptStatus: 'no_response',
+        reason: 'no_response_timeout',
+        attemptCount: 1,
+        supervisorAttentionRequired: false,
+        assignmentReleased: true,
+        deadlineAt: PAST_DEADLINE.toISOString(),
+        escalatedAt: NOW.toISOString(),
+      },
+    };
+
+    await expect(publisher.publishEscalation(event)).rejects.toThrow(/queue unavailable/);
   });
 
   it('PrismaEscalationRepository performs conditional atomic escalation with audit log and outbox event', async () => {
@@ -496,8 +572,12 @@ describe('@orbit/escalation-worker', () => {
       assignmentId: ASSIGNMENT_ID,
       provider: 'twilio',
       providerCallId: 'CA-1',
+      targetPhone: '+15551234567',
+      idempotencyKey: 'idem-esc-1',
       status: attemptStatus,
       deadlineAt: PAST_DEADLINE,
+      errorMessage: null,
+      createdAt: PAST_DEADLINE,
       updatedAt: PAST_DEADLINE,
       assignment: {
         id: ASSIGNMENT_ID,
@@ -505,11 +585,17 @@ describe('@orbit/escalation-worker', () => {
         responderId: RESPONDER_ID,
         serviceType: 'police',
         status: 'calling',
+        notes: null,
         releasedAt,
+        createdAt: PAST_DEADLINE,
+        updatedAt: PAST_DEADLINE,
         incident: {
           id: INCIDENT_ID,
           jurisdictionId: JURISDICTION_ID,
           correlationId: 'corr-prisma-1',
+        },
+        responder: {
+          unitId: 'POL-301',
         },
         _count: {
           attempts: 3,
@@ -594,6 +680,7 @@ describe('@orbit/escalation-worker', () => {
     const expired = await repository.findExpiredAttempts(NOW, 10);
     expect(expired).toHaveLength(1);
     expect(expired[0]?.attemptCount).toBe(3);
+    expect(expired[0]?.unitId).toBe('POL-301');
 
     const first = await repository.escalateAttemptAtomic({
       attemptId: ATTEMPT_1_ID,

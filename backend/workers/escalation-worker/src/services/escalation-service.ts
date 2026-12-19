@@ -9,7 +9,7 @@ import {
   ESCALATION_EVENT_TYPE,
   buildEscalationEvent,
   isGracePeriodElapsed,
-  type EscalationEventPayload,
+  type DispatchEscalationRequestedEventV1,
   type EscalationReason,
   type EscalationTargetAttemptStatus,
 } from '../utils/escalation-event.js';
@@ -28,7 +28,7 @@ export interface EscalationScanResult {
   readonly skippedWithinGrace: number;
   readonly skippedAlreadyHandled: number;
   readonly failed: number;
-  readonly publishedEvents: readonly EscalationEventPayload[];
+  readonly publishedEvents: readonly DispatchEscalationRequestedEventV1[];
   readonly errors: readonly EscalationScanError[];
 }
 
@@ -127,7 +127,7 @@ export class EscalationService {
     let skippedWithinGrace = 0;
     let skippedAlreadyHandled = 0;
     let failed = 0;
-    const publishedEvents: EscalationEventPayload[] = [];
+    const publishedEvents: DispatchEscalationRequestedEventV1[] = [];
     const errors: EscalationScanError[] = [];
 
     for (const attempt of expiredAttempts) {
@@ -179,12 +179,14 @@ export class EscalationService {
 
       const event = buildEscalationEvent({
         occurredAt: now,
+        deadlineAt: attempt.deadlineAt,
         correlationId: attempt.correlationId,
         jurisdictionId: attempt.jurisdictionId,
         incidentId: attempt.incidentId,
         assignmentId: attempt.assignmentId,
         attemptId: attempt.attemptId,
         responderId: attempt.responderId,
+        unitId: attempt.unitId,
         serviceType: attempt.serviceType,
         attemptStatus: attempt.status,
         nextAttemptStatus,
@@ -208,7 +210,7 @@ export class EscalationService {
             incidentId: attempt.incidentId,
             previousStatus: attempt.status,
             attemptCount: attempt.attemptCount,
-            supervisorAttentionRequired: event.supervisorAttentionRequired,
+            supervisorAttentionRequired: event.payload.supervisorAttentionRequired,
             ...(providerStatus !== undefined ? { providerStatus } : {}),
             ...(detailReason !== undefined ? { reconcileReason: detailReason } : {}),
           },
@@ -237,7 +239,7 @@ export class EscalationService {
       }
 
       escalated += 1;
-      if (event.supervisorAttentionRequired) {
+      if (event.payload.supervisorAttentionRequired) {
         supervisorEscalated += 1;
       }
 
@@ -269,7 +271,7 @@ export class EscalationService {
           incidentId: attempt.incidentId,
           nextAttemptStatus,
           escalationReason: disposition.escalationReason,
-          supervisorAttentionRequired: event.supervisorAttentionRequired,
+          supervisorAttentionRequired: event.payload.supervisorAttentionRequired,
         },
         'Escalated expired dispatch attempt'
       );

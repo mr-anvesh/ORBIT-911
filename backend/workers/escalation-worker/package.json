@@ -19,7 +19,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@aws-sdk/client-sqs": "^3.782.0",
     "@orbit/contracts": "workspace:*",
     "@orbit/db": "workspace:*",
     "@orbit/messaging": "workspace:*",

@@ -1,16 +1,20 @@
-import { SendMessageCommand, type SendMessageCommandOutput } from '@aws-sdk/client-sqs';
-import { SQS_QUEUE_NAMES } from '@orbit/contracts';
-import { SQS_CORRELATION_ID_ATTRIBUTE, assertHttpUrl, buildQueueUrlMap } from '@orbit/messaging';
 import {
-  EscalationEventPayloadSchema,
-  type EscalationEventPayload,
+  SqsBatchPublisher,
+  buildQueueUrlMap,
+  type PublishBatchResult,
+  type PublishMessageInput,
+  type SqsBatchSender,
+} from '@orbit/messaging';
+import {
+  DispatchEscalationRequestedEventV1Schema,
+  type DispatchEscalationRequestedEventV1,
 } from '../utils/escalation-event.js';
 
-export interface SqsMessageSender {
-  send(
-    command: SendMessageCommand,
-    options?: { abortSignal?: AbortSignal }
-  ): Promise<SendMessageCommandOutput>;
+export interface BatchEventPublisher {
+  publishBatch(
+    messages: readonly PublishMessageInput[],
+    options?: { readonly abortSignal?: AbortSignal }
+  ): Promise<PublishBatchResult>;
 }
 
 export interface PublishEscalationResult {
@@ -18,57 +22,59 @@ export interface PublishEscalationResult {
 }
 
 export interface EscalationPublisher {
-  publishEscalation(event: EscalationEventPayload): Promise<PublishEscalationResult>;
+  publishEscalation(event: DispatchEscalationRequestedEventV1): Promise<PublishEscalationResult>;
 }
 
 export interface SqsEscalationPublisherOptions {
-  readonly client: SqsMessageSender;
-  readonly queueUrl: string;
+  readonly publisher: BatchEventPublisher;
 }
 
 /**
- * Publishes validated dispatch escalation events onto the emergency-escalation SQS queue.
+ * Publishes validated DispatchEscalationRequestedEventV1 domain events via @orbit/messaging SqsBatchPublisher.
  */
 export class SqsEscalationPublisher implements EscalationPublisher {
-  private readonly client: SqsMessageSender;
-  private readonly queueUrl: string;
+  private readonly publisher: BatchEventPublisher;
 
   public constructor(options: SqsEscalationPublisherOptions) {
-    this.client = options.client;
-    this.queueUrl = assertHttpUrl(options.queueUrl, 'queueUrl');
+    this.publisher = options.publisher;
   }
 
   public static fromBaseQueueUrl(
-    client: SqsMessageSender,
+    client: SqsBatchSender,
     baseQueueUrl: string
   ): SqsEscalationPublisher {
     const queueUrls = buildQueueUrlMap(baseQueueUrl);
     return new SqsEscalationPublisher({
-      client,
-      queueUrl: queueUrls[SQS_QUEUE_NAMES.EMERGENCY_ESCALATION],
+      publisher: new SqsBatchPublisher({ client, queueUrls }),
     });
   }
 
-  public async publishEscalation(event: EscalationEventPayload): Promise<PublishEscalationResult> {
-    const validated = EscalationEventPayloadSchema.parse(event);
-    const command = new SendMessageCommand({
-      QueueUrl: this.queueUrl,
-      MessageBody: JSON.stringify(validated),
-      MessageAttributes: {
-        [SQS_CORRELATION_ID_ATTRIBUTE]: {
-          DataType: 'String',
-          StringValue: validated.correlationId,
-        },
-        'x-event-type': {
-          DataType: 'String',
-          StringValue: validated.eventType,
-        },
+  public async publishEscalation(
+    event: DispatchEscalationRequestedEventV1
+  ): Promise<PublishEscalationResult> {
+    const validated = DispatchEscalationRequestedEventV1Schema.parse(event);
+    const result = await this.publisher.publishBatch([
+      {
+        id: validated.eventId,
+        event: validated,
+        correlationId: validated.correlationId,
       },
-    });
+    ]);
 
-    const response = await this.client.send(command);
+    if (result.failed.length > 0) {
+      const failure = result.failed[0];
+      throw new Error(
+        `Failed to publish escalation event ${validated.eventId} to queue ${failure?.queue ?? 'unknown'}: ${failure?.code ?? 'UNKNOWN'} ${failure?.message ?? ''}`.trim()
+      );
+    }
+
+    const success = result.succeeded[0];
+    if (success === undefined) {
+      throw new Error(`No publish outcome returned for escalation event ${validated.eventId}`);
+    }
+
     return {
-      ...(response.MessageId !== undefined ? { messageId: response.MessageId } : {}),
+      ...(success.messageId.length > 0 ? { messageId: success.messageId } : {}),
     };
   }
 }

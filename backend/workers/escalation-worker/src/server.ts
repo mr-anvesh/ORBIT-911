@@ -4,10 +4,7 @@ import { createLogger, createServiceMetrics } from '@orbit/observability';
 import { createEscalationWorker } from './app.js';
 import { loadEscalationWorkerConfig } from './config/index.js';
 import { SqsEscalationPublisher } from './consumers/escalation-publisher.js';
-import {
-  PrismaEscalationRepository,
-  type EscalationPrismaClient,
-} from './models/escalation-repository.js';
+import { PrismaEscalationRepository } from './models/escalation-repository.js';
 
 async function main(): Promise<void> {
   const config = loadEscalationWorkerConfig();
@@ -32,7 +29,7 @@ async function main(): Promise<void> {
     ...(config.sqsEndpoint !== undefined ? { endpoint: config.sqsEndpoint } : {}),
   });
 
-  const repository = new PrismaEscalationRepository(prisma as unknown as EscalationPrismaClient);
+  const repository = new PrismaEscalationRepository(prisma);
   const publisher = SqsEscalationPublisher.fromBaseQueueUrl(sqsClient, config.sqsBaseQueueUrl);
 
   const worker = createEscalationWorker({
