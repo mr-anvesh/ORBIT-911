@@ -1,0 +1,210 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  directUrl  = env("DIRECT_URL")
+  extensions = [postgis]
+}
+
+model Jurisdiction {
+  id         String      @id @default(uuid()) @db.Uuid
+  code       String      @unique
+  name       String
+  timezone   String      @default("UTC")
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt  DateTime    @updatedAt @map("updated_at") @db.Timestamptz()
+  users      AdminUser[]
+  incidents  Incident[]
+  responders Responder[]
+
+  @@map("jurisdictions")
+}
+
+model AdminUser {
+  id              String           @id @default(uuid()) @db.Uuid
+  jurisdictionId  String           @map("jurisdiction_id") @db.Uuid
+  email           String           @unique
+  passwordHash    String           @map("password_hash")
+  role            String           @default("dispatcher")
+  isActive        Boolean          @default(true) @map("is_active")
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt       DateTime         @updatedAt @map("updated_at") @db.Timestamptz()
+  jurisdiction    Jurisdiction     @relation(fields: [jurisdictionId], references: [id])
+  refreshSessions RefreshSession[]
+
+  @@index([jurisdictionId], map: "idx_admin_users_jurisdiction")
+  @@map("admin_users")
+}
+
+model RefreshSession {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz()
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz()
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  user      AdminUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt], map: "idx_refresh_sessions_user")
+  @@map("refresh_sessions")
+}
+
+model Incident {
+  id                    String                                 @id @default(uuid()) @db.Uuid
+  jurisdictionId        String                                 @map("jurisdiction_id") @db.Uuid
+  callId                String?                                @map("call_id")
+  correlationId         String?                                @unique @map("correlation_id")
+  callerPhone           String?                                @map("caller_phone")
+  callerLocation        Json?                                  @map("caller_location")
+  callerPoint           Unsupported("geography(Point, 4326)")? @map("caller_point")
+  transcript            String?
+  aiClassification      String?                                @map("ai_classification")
+  aiSeverity            String?                                @map("ai_severity")
+  aiSummary             String?                                @map("ai_summary")
+  aiRecommendedDispatch Json?                                  @map("ai_recommended_dispatch")
+  aiStatus              String                                 @default("pending") @map("ai_status")
+  aiNotes               String?                                @map("ai_notes")
+  adminNotes            String?                                @map("admin_notes")
+  status                String                                 @default("new")
+  version               Int                                    @default(1)
+  createdAt             DateTime                               @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt             DateTime                               @updatedAt @map("updated_at") @db.Timestamptz()
+  jurisdiction          Jurisdiction                           @relation(fields: [jurisdictionId], references: [id])
+  assignments           DispatchAssignment[]
+
+  @@index([jurisdictionId, status, createdAt(sort: Desc), id(sort: Desc)], map: "idx_incidents_queue")
+  @@map("incidents")
+}
+
+model Responder {
+  id              String               @id @default(uuid()) @db.Uuid
+  jurisdictionId  String               @map("jurisdiction_id") @db.Uuid
+  unitId          String               @unique @map("unit_id")
+  serviceType     String               @map("service_type")
+  phoneNumber     String?              @map("phone_number")
+  status          String               @default("off-duty")
+  createdAt       DateTime             @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt       DateTime             @updatedAt @map("updated_at") @db.Timestamptz()
+  jurisdiction    Jurisdiction         @relation(fields: [jurisdictionId], references: [id])
+  location        ResponderLocation?
+  locationHistory LocationHistory[]
+  assignments     DispatchAssignment[]
+
+  @@index([jurisdictionId, serviceType, status], map: "idx_responders_eligibility")
+  @@map("responders")
+}
+
+model ResponderLocation {
+  responderId String                                @id @map("responder_id") @db.Uuid
+  position    Unsupported("geography(Point, 4326)")
+  seq         BigInt                                @default(0)
+  accuracy    Float?
+  heading     Float?
+  observedAt  DateTime                              @map("observed_at") @db.Timestamptz()
+  updatedAt   DateTime                              @updatedAt @map("updated_at") @db.Timestamptz()
+  responder   Responder                             @relation(fields: [responderId], references: [id], onDelete: Cascade)
+
+  @@map("responder_locations")
+}
+
+model LocationHistory {
+  id          String                                @default(uuid()) @db.Uuid
+  responderId String                                @map("responder_id") @db.Uuid
+  position    Unsupported("geography(Point, 4326)")
+  seq         BigInt                                @default(0)
+  accuracy    Float?
+  heading     Float?
+  observedAt  DateTime                              @map("observed_at") @db.Timestamptz()
+  createdAt   DateTime                              @default(now()) @map("created_at") @db.Timestamptz()
+  responder   Responder                             @relation(fields: [responderId], references: [id], onDelete: Cascade)
+
+  @@id([id, createdAt])
+  @@index([responderId, observedAt(sort: Desc)], map: "idx_location_history_responder_observed")
+  @@map("location_history")
+}
+
+model DispatchAssignment {
+  id          String            @id @default(uuid()) @db.Uuid
+  incidentId  String            @map("incident_id") @db.Uuid
+  responderId String            @map("responder_id") @db.Uuid
+  serviceType String            @map("service_type")
+  status      String
+  notes       String?
+  releasedAt  DateTime?         @map("released_at") @db.Timestamptz()
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt   DateTime          @updatedAt @map("updated_at") @db.Timestamptz()
+  incident    Incident          @relation(fields: [incidentId], references: [id])
+  responder   Responder         @relation(fields: [responderId], references: [id])
+  attempts    DispatchAttempt[]
+
+  @@index([incidentId, serviceType], map: "idx_dispatch_assignments_incident")
+  @@map("dispatch_assignments")
+}
+
+model DispatchAttempt {
+  id             String             @id @default(uuid()) @db.Uuid
+  assignmentId   String             @map("assignment_id") @db.Uuid
+  provider       String
+  providerCallId String?            @map("provider_call_id")
+  targetPhone    String             @map("target_phone")
+  idempotencyKey String             @unique @map("idempotency_key")
+  status         String             @default("pending")
+  deadlineAt     DateTime           @map("deadline_at") @db.Timestamptz()
+  errorMessage   String?            @map("error_message")
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt      DateTime           @updatedAt @map("updated_at") @db.Timestamptz()
+  assignment     DispatchAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+
+  @@index([status, deadlineAt], map: "idx_dispatch_attempts_deadline")
+  @@index([assignmentId], map: "idx_dispatch_attempts_assignment")
+  @@map("dispatch_attempts")
+}
+
+model WebhookEvent {
+  id              String   @id @default(uuid()) @db.Uuid
+  provider        String
+  providerEventId String   @map("provider_event_id")
+  providerCallId  String?  @map("provider_call_id")
+  eventType       String   @map("event_type")
+  payload         Json
+  receivedAt      DateTime @default(now()) @map("received_at") @db.Timestamptz()
+
+  @@unique([provider, providerEventId], map: "idx_webhook_dedup")
+  @@index([provider, providerCallId], map: "idx_webhook_provider_call")
+  @@map("webhook_events")
+}
+
+model AuditLog {
+  id         String   @default(uuid()) @db.Uuid
+  actorId    String?  @map("actor_id")
+  actorRole  String?  @map("actor_role")
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@id([id, createdAt])
+  @@index([entityType, entityId, createdAt(sort: Desc)], map: "idx_audit_logs_entity")
+  @@map("audit_logs")
+}
+
+model OutboxEvent {
+  id            String    @id @default(uuid()) @db.Uuid
+  aggregateType String    @map("aggregate_type")
+  aggregateId   String    @map("aggregate_id")
+  eventType     String    @map("event_type")
+  payload       Json
+  attempts      Int       @default(0)
+  leaseOwner    String?   @map("lease_owner")
+  leaseUntil    DateTime? @map("lease_until") @db.Timestamptz()
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz()
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@index([publishedAt, leaseUntil, createdAt], map: "idx_outbox_pending")
+  @@map("outbox_events")
+}
