@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package orbit.location.v1;
+
+service LocationService {
+  rpc IngestLocation(IngestLocationRequest) returns (IngestLocationResponse);
+  rpc FindNearestFreeCandidates(FindCandidatesRequest) returns (FindCandidatesResponse);
+  rpc ComputeRouteEta(ComputeRouteEtaRequest) returns (ComputeRouteEtaResponse);
+  rpc SetResponderDuty(SetResponderDutyRequest) returns (SetResponderDutyResponse);
+}
+
+message IngestLocationRequest {
+  string responder_id = 1;
+  string unit_id = 2;
+  string jurisdiction_id = 3;
+  string service_type = 4;
+  double lat = 5;
+  double lng = 6;
+  double accuracy_meters = 7;
+  double heading_degrees = 8;
+  string observed_at = 9;
+  int64 seq = 10;
+}
+
+message IngestLocationResponse {
+  bool accepted = 1;
+  string rejection_reason = 2;
+  int64 latest_seq = 3;
+}
+
+message FindCandidatesRequest {
+  string jurisdiction_id = 1;
+  string service_type = 2;
+  double target_lat = 3;
+  double target_lng = 4;
+  double radius_meters = 5;
+  int32 limit = 6;
+  int32 max_staleness_seconds = 7;
+}
+
+message CandidateUnit {
+  string responder_id = 1;
+  string unit_id = 2;
+  string phone_number = 3;
+  string service_type = 4;
+  double lat = 5;
+  double lng = 6;
+  double distance_meters = 7;
+  string observed_at = 8;
+}
+
+message FindCandidatesResponse {
+  repeated CandidateUnit candidates = 1;
+  bool fallback_used = 2;
+}
+
+message ComputeRouteEtaRequest {
+  string incident_id = 1;
+  string unit_id = 2;
+  double origin_lat = 3;
+  double origin_lng = 4;
+  double destination_lat = 5;
+  double destination_lng = 6;
+  bool include_polyline = 7;
+}
+
+message ComputeRouteEtaResponse {
+  int32 duration_seconds = 1;
+  int32 distance_meters = 2;
+  string encoded_polyline = 3;
+  bool cached = 4;
+  bool approximate = 5;
+}
+
+message SetResponderDutyRequest {
+  string responder_id = 1;
+  string unit_id = 2;
+  string jurisdiction_id = 3;
+  string service_type = 4;
+  string phone_number = 5;
+  string status = 6;
+}
+
+message SetResponderDutyResponse {
+  string responder_id = 1;
+  string unit_id = 2;
+  string status = 3;
+  string updated_at = 4;
+}

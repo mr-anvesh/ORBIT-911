@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package orbit.intake.v1;
+
+service IntakeService {
+  rpc CreateCallSession(CreateCallSessionRequest) returns (CreateCallSessionResponse);
+  rpc IngestWebhook(IngestWebhookRequest) returns (IngestWebhookResponse);
+}
+
+message GeoPoint {
+  double lat = 1;
+  double lng = 2;
+  string address = 3;
+}
+
+message CreateCallSessionRequest {
+  string jurisdiction_id = 1;
+  string caller_phone = 2;
+  GeoPoint caller_location = 3;
+  string client_ip = 4;
+}
+
+message CreateCallSessionResponse {
+  string correlation_id = 1;
+  string tracking_token = 2;
+  int64 expires_at_unix_ms = 3;
+}
+
+message IngestWebhookRequest {
+  string provider = 1;
+  string provider_event_id = 2;
+  string provider_call_id = 3;
+  string correlation_id = 4;
+  string event_type = 5;
+  string jurisdiction_id = 6;
+  string caller_phone = 7;
+  GeoPoint caller_location = 8;
+  string transcript = 9;
+  string raw_payload_json = 10;
+  string received_at = 11;
+}
+
+message IngestWebhookResponse {
+  string incident_id = 1;
+  bool deduplicated = 2;
+  string status = 3;
+  string tracking_token = 4;
+}

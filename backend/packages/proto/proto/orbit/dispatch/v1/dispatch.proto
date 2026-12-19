@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package orbit.dispatch.v1;
+
+service DispatchService {
+  rpc TriggerDispatch(TriggerDispatchRequest) returns (TriggerDispatchResponse);
+  rpc AcknowledgeAssignment(AckAssignmentRequest) returns (AckAssignmentResponse);
+  rpc GetActiveAssignment(GetActiveAssignmentRequest) returns (GetActiveAssignmentResponse);
+}
+
+message TriggerDispatchRequest {
+  string incident_id = 1;
+  repeated string services = 2;
+  int32 expected_incident_version = 3;
+  string idempotency_key = 4;
+  string jurisdiction_id = 5;
+}
+
+message ServiceCoverage {
+  string service_type = 1;
+  string status = 2;
+  string assigned_unit_id = 3;
+}
+
+message TriggerDispatchResponse {
+  string dispatch_operation_id = 1;
+  repeated ServiceCoverage coverage = 2;
+}
+
+message AckAssignmentRequest {
+  string assignment_id = 1;
+  string responder_id = 2;
+  string unit_id = 3;
+  string status = 4;
+  string acknowledged_at = 5;
+}
+
+message AssignmentDetail {
+  string assignment_id = 1;
+  string incident_id = 2;
+  string responder_id = 3;
+  string unit_id = 4;
+  string service_type = 5;
+  string status = 6;
+  string created_at = 7;
+  string released_at = 8;
+  double incident_lat = 9;
+  double incident_lng = 10;
+  string incident_address = 11;
+  string incident_summary = 12;
+  string ai_severity = 13;
+}
+
+message AckAssignmentResponse {
+  AssignmentDetail assignment = 1;
+}
+
+message GetActiveAssignmentRequest {
+  string responder_id = 1;
+  string unit_id = 2;
+}
+
+message GetActiveAssignmentResponse {
+  bool has_active = 1;
+  AssignmentDetail assignment = 2;
+}

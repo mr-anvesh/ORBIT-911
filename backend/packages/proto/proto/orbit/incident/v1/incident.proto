@@ -1,0 +1,125 @@
+syntax = "proto3";
+
+package orbit.incident.v1;
+
+service IncidentService {
+  rpc ListIncidents(ListIncidentsRequest) returns (ListIncidentsResponse);
+  rpc GetIncident(GetIncidentRequest) returns (GetIncidentResponse);
+  rpc ApproveIncident(ApproveIncidentRequest) returns (ApproveIncidentResponse);
+  rpc RejectIncident(RejectIncidentRequest) returns (RejectIncidentResponse);
+  rpc ResolveIncident(ResolveIncidentRequest) returns (ResolveIncidentResponse);
+}
+
+message CallerLocation {
+  double lat = 1;
+  double lng = 2;
+  string address = 3;
+}
+
+message IncidentAssignmentSummary {
+  string id = 1;
+  string responder_id = 2;
+  string unit_id = 3;
+  string service_type = 4;
+  string status = 5;
+  string created_at = 6;
+  string released_at = 7;
+}
+
+message IncidentSummary {
+  string id = 1;
+  string jurisdiction_id = 2;
+  string call_id = 3;
+  string caller_phone = 4;
+  CallerLocation caller_location = 5;
+  string ai_classification = 6;
+  string ai_severity = 7;
+  string ai_summary = 8;
+  repeated string ai_recommended_dispatch = 9;
+  string ai_status = 10;
+  string status = 11;
+  int32 version = 12;
+  string created_at = 13;
+  string updated_at = 14;
+}
+
+message IncidentDetail {
+  string id = 1;
+  string jurisdiction_id = 2;
+  string call_id = 3;
+  string caller_phone = 4;
+  CallerLocation caller_location = 5;
+  string transcript = 6;
+  string ai_classification = 7;
+  string ai_severity = 8;
+  string ai_summary = 9;
+  repeated string ai_recommended_dispatch = 10;
+  string ai_notes = 11;
+  string ai_status = 12;
+  string status = 13;
+  string admin_notes = 14;
+  string dispatch_log_json = 15;
+  int32 version = 16;
+  string created_at = 17;
+  string updated_at = 18;
+  repeated IncidentAssignmentSummary assignments = 19;
+}
+
+message ListIncidentsRequest {
+  string jurisdiction_id = 1;
+  repeated string statuses = 2;
+  int32 limit = 3;
+  string cursor = 4;
+}
+
+message ListIncidentsResponse {
+  repeated IncidentSummary incidents = 1;
+  string next_cursor = 2;
+  bool has_more = 3;
+}
+
+message GetIncidentRequest {
+  string incident_id = 1;
+  string jurisdiction_id = 2;
+}
+
+message GetIncidentResponse {
+  IncidentDetail incident = 1;
+}
+
+message ApproveIncidentRequest {
+  string incident_id = 1;
+  string jurisdiction_id = 2;
+  int32 expected_version = 3;
+  string notes = 4;
+  repeated string dispatch_services = 5;
+  string actor_id = 6;
+}
+
+message ApproveIncidentResponse {
+  IncidentDetail incident = 1;
+}
+
+message RejectIncidentRequest {
+  string incident_id = 1;
+  string jurisdiction_id = 2;
+  int32 expected_version = 3;
+  string reason = 4;
+  string actor_id = 5;
+}
+
+message RejectIncidentResponse {
+  IncidentDetail incident = 1;
+}
+
+message ResolveIncidentRequest {
+  string incident_id = 1;
+  string jurisdiction_id = 2;
+  int32 expected_version = 3;
+  string resolution_notes = 4;
+  string actor_id = 5;
+}
+
+message ResolveIncidentResponse {
+  IncidentDetail incident = 1;
+}
