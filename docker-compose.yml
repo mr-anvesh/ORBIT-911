@@ -67,8 +67,6 @@ services:
 
   # ---------------------------------------------------------------------------
   # Full-stack application services & workers (opt-in via: --profile app)
-  # Note: notification-worker is not yet present in backend/workers/; the
-  # notification-send queue is provisioned in ElasticMQ and Terraform.
   # ---------------------------------------------------------------------------
 
   auth-service:
@@ -219,6 +217,8 @@ services:
       LOCATION_SERVICE_ADDR: location-service:50055
       JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-orbit-platform}
+      TRACKING_TOKEN_SECRET: ${TRACKING_TOKEN_SECRET:-orbit-local-dev-tracking-secret-change-me}
+      DEFAULT_JURISDICTION_ID: ${DEFAULT_JURISDICTION_ID:-}
       GRPC_DEFAULT_DEADLINE_MS: ${GRPC_DEFAULT_DEADLINE_MS:-1500}
       RATE_LIMIT_MAX_REQUESTS: ${RATE_LIMIT_MAX_REQUESTS:-100}
       RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-60000}

@@ -57,14 +57,14 @@ resource "aws_db_instance" "postgres" {
   vpc_security_group_ids = [aws_security_group.postgres.id]
   parameter_group_name   = aws_db_parameter_group.postgres.name
 
-  multi_az                  = var.rds_multi_az
-  publicly_accessible       = false
-  backup_retention_period   = 14
-  deletion_protection       = var.rds_deletion_protection
-  skip_final_snapshot       = !var.rds_deletion_protection
-  final_snapshot_identifier = var.rds_deletion_protection ? "${local.name_prefix}-postgres-final" : null
+  multi_az                   = var.rds_multi_az
+  publicly_accessible        = false
+  backup_retention_period    = 14
+  deletion_protection        = var.rds_deletion_protection
+  skip_final_snapshot        = !var.rds_deletion_protection
+  final_snapshot_identifier  = var.rds_deletion_protection ? "${local.name_prefix}-postgres-final" : null
   auto_minor_version_upgrade = true
-  copy_tags_to_snapshot     = true
+  copy_tags_to_snapshot      = true
 
   performance_insights_enabled          = true
   performance_insights_retention_period = 7
@@ -80,17 +80,13 @@ resource "aws_elasticache_subnet_group" "valkey" {
 }
 
 resource "aws_elasticache_parameter_group" "valkey" {
-  name_prefix = "${local.name_prefix}-valkey8-"
+  name        = "${local.name_prefix}-valkey8"
   family      = "valkey8"
   description = "ORBIT Valkey cluster parameters for GEO, Streams, and Pub/Sub."
 
   parameter {
     name  = "maxmemory-policy"
     value = "volatile-lru"
-  }
-
-  lifecycle {
-    create_before_destroy = true
   }
 }
 

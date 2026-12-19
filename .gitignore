@@ -49,3 +49,8 @@ backend/packages/proto/src/generated/
 decisions.tsv
 .audit/
 *.local
+
+# terraform
+.terraform/
+*.tfstate
+*.tfstate.*
