@@ -6,3 +6,8 @@ packages:
   - 'backend/workers/*'
 allowBuilds:
   esbuild: true
+  protobufjs: false
+  prisma: true
+  '@prisma/engines': true
+  '@prisma/client': true
+  bcrypt: true
