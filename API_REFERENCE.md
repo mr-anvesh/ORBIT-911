@@ -1,399 +1,165 @@
-# 📡 ORBIT — API Reference
+# ORBIT 2.0 API reference
 
-This document provides a complete reference for all internal API endpoints in the ORBIT system. All routes are Next.js App Router API handlers located in `app/api/`.
+This reference covers the implemented Express API Gateway (`backend/gateway`), the WebSocket server (`backend/services/realtime-gateway`), and the internal gRPC services (`backend/packages/proto`).
 
-**Base URL**: `http://localhost:3000` (development) or your deployed URL.
+## Base URLs
 
----
+- REST API Gateway default: `http://localhost:4000` (versioned routes under `/v1`).
+- Realtime WebSocket Gateway default: `ws://localhost:4010` (upgrade routes under `/ws`).
+- Internal gRPC services: `127.0.0.1:50051` through `127.0.0.1:50055` (configurable via `*_SERVICE_ADDR`).
 
-## Table of Contents
-- [Vapi Webhook](#1-vapi-webhook)
-- [Tickets](#2-tickets)
-  - [List Tickets](#21-list-tickets)
-  - [Get Ticket](#22-get-ticket)
-  - [Update Ticket](#23-update-ticket)
-  - [Approve Ticket](#24-approve-ticket)
-  - [Reject Ticket](#25-reject-ticket)
-- [Dispatch](#3-dispatch)
-  - [Dispatch Services](#31-dispatch-services-for-a-ticket)
-- [Responders](#4-responders)
-  - [List Responders](#41-list-responders)
-  - [Upsert Responder Location](#42-upsert-responder-location)
+## Operational endpoints
 
----
+Both `backend/gateway` (`:4000`) and `realtime-gateway` (`:4010`) expose the same operational HTTP routes outside `/v1`:
 
-## 1. Vapi Webhook
+| Method | Path       | Response                                                                                                                                                                |
+| ------ | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/healthz` | `200` with `{ "status": "ok", "service": "<service-name>" }`.                                                                                                           |
+| `GET`  | `/readyz`  | `200` when dependencies are ready or `503` when not ready. Gateway includes `{ "status", "checks" }`; realtime gateway includes `{ "status", "connections", "rooms" }`. |
+| `GET`  | `/metrics` | `200` Prometheus text exposition format.                                                                                                                                |
 
-### `POST /api/vapi-webhook`
+## Authentication, cookies, and CSRF contract
 
-The primary entry point for the system. Called by the Vapi platform at the end of every emergency call. Parses the call transcript, runs it through Gemini AI for classification, and saves the resulting ticket to Supabase.
+- **Access cookie (`orbit_admin_jwt`).** `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` when `NODE_ENV=production`, default max age `900s`. Contains an RS256 JWT verified via `auth-service` JWKS (`issuer: orbit-auth`, `audience: orbit-api`).
+- **Refresh cookie (`orbit_admin_refresh`).** `HttpOnly`, `SameSite=Strict`, `Path=/v1/auth/admin`, `Secure` when `NODE_ENV=production`, default max age `7d`. Backed by a hashed row in `refresh_sessions`.
+- **Roles.** Allowed values in JWT claims are `admin`, `dispatcher`, `supervisor`, and `responder`.
+- **CORS.** Credentials enabled for origins listed in `CORS_ALLOWED_ORIGINS`. Allowed headers include `Content-Type`, `Authorization`, `X-Correlation-Id`, `Idempotency-Key`, `Traceparent`, `Tracestate`, `X-Vapi-Secret`, and `X-Vapi-Signature`. Exposed headers are `X-Correlation-Id`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`.
+- **CSRF origin check.** Mutating methods (`POST`, `PUT`, `PATCH`, `DELETE`) must carry an `Origin` or `Referer` header matching `CORS_ALLOWED_ORIGINS`, returning `403 FORBIDDEN` otherwise. Safe methods (`GET`, `HEAD`, `OPTIONS`) and `/v1/intake/webhooks/vapi` bypass the check.
+- **Webhook authentication.** When `VAPI_WEBHOOK_SECRET` is configured, `POST /v1/intake/webhooks/vapi` verifies the `X-Vapi-Secret` header with `crypto.timingSafeEqual`.
+- **Rate limiting.** Applied to all `/v1/*` routes using Redis sliding windows (with in-memory fallback and fail-open on Redis errors). Default is `100` requests per `60000ms` per authenticated user or client IP. Responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`; `429` responses also include `Retry-After`.
+- **Correlation headers.** Gateway accepts and echoes `X-Correlation-Id` and W3C `Traceparent`/`Tracestate`, forwarding them into gRPC metadata.
 
-**Trigger**: Vapi `end-of-call-report` webhook event.
+## REST `/v1` endpoints
 
-**Request Body (Vapi Format)**:
+Every route below is mounted in `backend/gateway/src/routes/v1/`.
+
+### Auth (`/v1/auth`)
+
+| Method | Path                            | Auth and roles                                         | Status | Notes                                                                                                                                       |
+| ------ | ------------------------------- | ------------------------------------------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST` | `/v1/auth/admin/login`          | Public (CSRF checked)                                  | `200`  | Body: `{ email, password }` (password max 72 UTF-8 bytes). Sets `orbit_admin_jwt` and `orbit_admin_refresh`. Returns `{ user, expiresAt }`. |
+| `POST` | `/v1/auth/admin/refresh`        | `orbit_admin_refresh` cookie                           | `200`  | Rotates session cookies. Returns `{ user, expiresAt }`.                                                                                     |
+| `POST` | `/v1/auth/admin/logout`         | Optional cookies                                       | `200`  | Revokes refresh session when cookie is present and clears both cookies. Returns `{ success: true }`.                                        |
+| `GET`  | `/v1/auth/admin/session`        | `orbit_admin_jwt`                                      | `200`  | Returns `{ user: { userId, email, role, jurisdictionId } }`.                                                                                |
+| `POST` | `/v1/auth/tracking/:incidentId` | `orbit_admin_jwt`; `admin`, `dispatcher`, `supervisor` | `200`  | Body: `{ ttlSeconds }` (default `3600`, range `60` to `86400`). Returns `{ trackingToken, incidentId, expiresAt }`.                         |
+
+### Intake (`/v1/intake`)
+
+| Method | Path                       | Auth and roles                          | Status | Notes                                                                                                                                                                                 |
+| ------ | -------------------------- | --------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST` | `/v1/intake/sessions`      | Public (CSRF checked)                   | `201`  | Optional body: `{ jurisdictionId?, callerPhone?, callerLocation? }`. Returns `{ correlationId, trackingToken, expiresAt }`.                                                           |
+| `POST` | `/v1/intake/webhooks/vapi` | Optional `X-Vapi-Secret` (CSRF skipped) | `202`  | Accepts nested (`{ message, correlationId? }`) or flat Vapi webhook payloads. Deduplicates on `(provider, providerEventId)` and persists incident plus `incident.created` outbox row. |
+
+### Incidents (`/v1/incidents`)
+
+All `/v1/incidents` routes require `orbit_admin_jwt` with role `admin`, `dispatcher`, or `supervisor`.
+
+| Method | Path                        | Status | Notes                                                                                                                                                                                               |
+| ------ | --------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/v1/incidents`             | `200`  | Query: `status?` (`new`, `ai_analyzed`, `approved`, `dispatched`, `resolved`, `rejected`), `cursor?`, `limit?` (`1` to `100`, default `20`), `jurisdictionId?`. Returns cursor-paginated summaries. |
+| `GET`  | `/v1/incidents/:id`         | `200`  | Returns full incident detail including assignments and transcript.                                                                                                                                  |
+| `POST` | `/v1/incidents/:id/approve` | `200`  | Body: `{ expectedVersion, notes?, dispatchServices? }`. Transitions incident with optimistic concurrency check on `expectedVersion`.                                                                |
+| `POST` | `/v1/incidents/:id/reject`  | `200`  | Body: `{ expectedVersion, reason }`. Transitions incident with optimistic concurrency check.                                                                                                        |
+| `POST` | `/v1/incidents/:id/resolve` | `200`  | Body: `{ expectedVersion, notes? }`. Transitions incident with optimistic concurrency check.                                                                                                        |
+
+### Dispatch (`/v1/incidents/:id/dispatch`)
+
+| Method | Path                         | Auth and roles                                         | Status | Notes                                                                                                                                                                                                                  |
+| ------ | ---------------------------- | ------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST` | `/v1/incidents/:id/dispatch` | `orbit_admin_jwt`; `admin`, `dispatcher`, `supervisor` | `200`  | Body: `{ expectedIncidentVersion, idempotencyKey, services? }`. Also accepts `Idempotency-Key` header; if both header and body are provided, they must match. Returns `{ dispatchOperationId, incidentId, coverage }`. |
+
+### Responders (`/v1/responders`)
+
+All `/v1/responders` routes require `orbit_admin_jwt` with role `responder`, `admin`, or `supervisor`.
+
+| Method | Path                         | Status | Notes                                                                                                                                                       |
+| ------ | ---------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST` | `/v1/responders/me/location` | `202`  | Body: `{ lat, lng, accuracy?, heading?, observedAt, seq }`. Uses `X-Unit-Id` header when provided, falling back to `claims.sub`. Validates monotonic `seq`. |
+| `POST` | `/v1/responders/me/duty`     | `200`  | Body: `{ unitId, serviceType, status, phoneNumber?, location? }` (`status`: `on-duty` or `off-duty`; `phoneNumber` required for `on-duty`).                 |
+
+### Maps (`/v1/maps`)
+
+All `/v1/maps` routes require `orbit_admin_jwt`.
+
+| Method | Path              | Status | Notes                                                                                                                                                       |
+| ------ | ----------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST` | `/v1/maps/eta`    | `200`  | Body: `{ origin, destination, incidentId?, unitId? }`. Proxies Google Maps Routes with Redis caching and circuit-breaker fallback.                          |
+| `POST` | `/v1/maps/nearby` | `200`  | Body: `{ lat, lng, radiusMeters?, includedTypes?, maxResultCount? }` (`radiusMeters` default `5000`, max `50000`; `maxResultCount` default `10`, max `20`). |
+
+### Unmounted client helper paths
+
+`frontend/src/api/client.ts` currently defines three helper methods whose routes are not mounted in `backend/gateway/src/routes/v1/index.ts`: `POST /v1/intake/manual`, `GET /v1/responders/me/assignment`, and `GET /v1/tracking/:ticketId`. Treat them as pending gateway routes rather than active endpoints.
+
+## Error format and status mapping
+
+All gateway errors return JSON with this envelope:
+
 ```json
 {
-  "message": {
-    "type": "end-of-call-report",
-    "artifact": {
-      "transcript": "Caller: There is a fire at 123 Main Street..."
-    },
-    "call": {
-      "id": "vapi-call-id-xyz",
-      "customer": { "number": "+15551234567" }
-    }
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Human-readable message",
+    "correlationId": "uuid-or-header-value",
+    "details": {}
   }
 }
 ```
 
-**Request Body (Manual/Direct Format)**:
-```json
-{
-  "transcript": "Caller: There is a fire at 123 Main Street...",
-  "caller_phone": "+15551234567",
-  "caller_location": { "lat": 37.7749, "lng": -122.4194, "address": "123 Main St" }
-}
-```
-
-**Success Response** `200 OK`:
-```json
-{
-  "success": true,
-  "ticket": {
-    "id": "uuid-v4",
-    "caller_phone": "+15551234567",
-    "caller_location": { "lat": 37.7749, "lng": -122.4194 },
-    "transcript": "...",
-    "status": "ai_analyzed",
-    "ai_classification": "fire",
-    "ai_severity": "critical",
-    "ai_summary": "Structure fire at 123 Main Street requiring immediate fire department response.",
-    "ai_recommended_dispatch": ["fire", "ambulance"],
-    "ai_notes": "Caller reported smoke and visible flames.",
-    "created_at": "2026-03-15T10:00:00Z",
-    "updated_at": "2026-03-15T10:00:01Z"
-  }
-}
-```
-
-**Error Responses**:
-| Status | Reason |
-|---|---|
-| `400` | No transcript provided in the request body |
-| `500` | Gemini analysis failed or Supabase insert error |
-
----
-
-## 2. Tickets
-
-### 2.1 List Tickets
-
-#### `GET /api/tickets`
-
-Fetches all tickets, ordered by `created_at` descending. Optionally filters by status.
-
-**Query Parameters**:
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `status` | `string` | No | Filter by ticket status. One of: `new`, `ai_analyzed`, `approved`, `dispatched`, `resolved`, `rejected`, `all`. |
-
-**Example**:
-```
-GET /api/tickets?status=ai_analyzed
-```
-
-**Success Response** `200 OK`:
-```json
-{
-  "tickets": [
-    {
-      "id": "uuid-v4",
-      "status": "ai_analyzed",
-      "ai_classification": "police",
-      "ai_severity": "high",
-      "ai_summary": "...",
-      ...
-    }
-  ]
-}
-```
-
----
-
-### 2.2 Get Ticket
-
-#### `GET /api/tickets/[id]`
-
-Fetches a single ticket by its UUID.
-
-**Path Parameters**:
-| Parameter | Type | Description |
-|---|---|---|
-| `id` | `string` (UUID) | The unique ticket ID. |
-
-**Success Response** `200 OK`:
-```json
-{
-  "ticket": { ... }
-}
-```
-
-**Error Responses**:
-| Status | Reason |
-|---|---|
-| `404` | Ticket with the given `id` not found |
-| `500` | Database error |
-
----
-
-### 2.3 Update Ticket
-
-#### `PATCH /api/tickets/[id]`
-
-Applies a partial update to a ticket. Used for general field updates such as changing `ai_severity` or `admin_notes`. The `updated_at` timestamp is automatically set.
-
-**Path Parameters**:
-| Parameter | Type | Description |
-|---|---|---|
-| `id` | `string` (UUID) | The unique ticket ID. |
-
-**Request Body**: Any valid ticket fields to update.
-```json
-{
-  "ai_severity": "medium",
-  "admin_notes": "Caller confirmed it's a minor incident."
-}
-```
-
-**Success Response** `200 OK`:
-```json
-{
-  "ticket": { ... }
-}
-```
-
----
-
-### 2.4 Approve Ticket
-
-#### `POST /api/tickets/[id]/approve`
-
-Transitions a ticket's status to `approved`, making it eligible for dispatch. Optionally allows the admin to override the AI-recommended dispatch services.
-
-**Path Parameters**:
-| Parameter | Type | Description |
-|---|---|---|
-| `id` | `string` (UUID) | The unique ticket ID. |
-
-**Request Body**:
-```json
-{
-  "notes": "Verified emergency. Dispatching police and ambulance.",
-  "dispatch_services": ["police", "ambulance"]
-}
-```
-> `dispatch_services` is optional. If provided, it overrides `ai_recommended_dispatch`. If omitted, the AI's recommendation is used.
-
-**Success Response** `200 OK`:
-```json
-{
-  "success": true,
-  "ticket": {
-    "id": "...",
-    "status": "approved",
-    "admin_notes": "Verified emergency. Dispatching police and ambulance.",
-    ...
-  }
-}
-```
-
----
-
-### 2.5 Reject Ticket
-
-#### `POST /api/tickets/[id]/reject`
-
-Transitions a ticket's status to `rejected`. Records the reason for rejection in `admin_notes`.
-
-**Path Parameters**:
-| Parameter | Type | Description |
-|---|---|---|
-| `id` | `string` (UUID) | The unique ticket ID. |
-
-**Request Body**:
-```json
-{
-  "reason": "Duplicate call. Original ticket #abc123 already active."
-}
-```
-
-**Success Response** `200 OK`:
-```json
-{
-  "success": true,
-  "ticket": {
-    "id": "...",
-    "status": "rejected",
-    "admin_notes": "Duplicate call...",
-    ...
-  }
-}
-```
-
----
-
-## 3. Dispatch
-
-### 3.1 Dispatch Services for a Ticket
-
-#### `POST /api/dispatch/[ticketId]`
-
-Triggers outbound AI voice dispatch calls to the appropriate emergency services for a given ticket. The ticket **must** be in `approved` status before this can be called.
-
-Uses `lib/dispatch.js` to place calls via the **Vapi Outbound Call API**. In `DEMO_MODE=true`, calls are logged to the console but not actually placed.
-
-Dispatch target resolution order:
-1. On-duty responders in the `responders` table matching the requested service(s), with a valid `phone_number`.
-2. Fallback service numbers from environment variables (`DISPATCH_*_NUMBER`) when no matching responder numbers are available.
-
-**Path Parameters**:
-| Parameter | Type | Description |
-|---|---|---|
-| `ticketId` | `string` (UUID) | The unique ticket ID. |
-
-**Request Body**:
-```json
-{
-  "services": ["police", "fire"]
-}
-```
-> `services` is optional. If omitted, the value of `ticket.ai_recommended_dispatch` is used.
-
-**Success Response** `200 OK`:
-```json
-{
-  "success": true,
-  "dispatched": ["police", "fire"],
-  "results": [
-    {
-      "service": "police",
-      "number": "+15551112222",
-      "success": true,
-      "demo": false,
-      "sid": "vapi-call-id-abc",
-      "status": "queued",
-      "provider": "vapi"
-    },
-    {
-      "service": "fire",
-      "number": "+15553334444",
-      "success": true,
-      "demo": false,
-      "sid": "vapi-call-id-def",
-      "status": "queued",
-      "provider": "vapi"
-    }
-  ]
-}
-```
-
-**Error Responses**:
-| Status | Reason |
-|---|---|
-| `400` | Ticket status is not `approved` |
-| `404` | Ticket not found |
-| `500` | Vapi API call failed |
-
----
-
-## 4. Responders
-
-### 4.1 List Responders
-
-#### `GET /api/responders`
-
-Fetches all registered responder units and their last known location and status, ordered by `unit_id`.
-
-**Success Response** `200 OK`:
-```json
-{
-  "responders": [
-    {
-      "id": "uuid-v4",
-      "unit_id": "POLICE-01",
-      "service_type": "police",
-      "phone_number": "+15551234567",
-      "location": { "lat": 37.7749, "lng": -122.4194 },
-      "status": "on-duty",
-      "last_ping": "2026-03-15T10:05:00Z",
-      "updated_at": "2026-03-15T10:05:00Z"
-    }
-  ]
-}
-```
-
----
-
-### 4.2 Upsert Responder Location
-
-#### `POST /api/responders`
-
-Creates or updates a responder's location and status based on `unit_id`. This is the endpoint called by the **Responder Duty Page** on a recurring interval to ping the responder's GPS location.
-
-**Request Body**:
-```json
-{
-  "unit_id": "POLICE-01",
-  "service_type": "police",
-  "phone_number": "+15551234567",
-  "location": { "lat": 37.7749, "lng": -122.4194 },
-  "status": "on-duty"
-}
-```
-
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `unit_id` | `string` | **Yes** | Unique identifier for the responder unit. |
-| `service_type` | `string` | No | `police` \| `ambulance` \| `fire` |
-| `phone_number` | `string` | Conditionally | Required when `status` is `on-duty`. Must be E.164 format, e.g. `+15551234567`. |
-| `location` | `object` | No | `{ lat: number, lng: number }` |
-| `status` | `string` | No | `off-duty` \| `on-duty` \| `dispatched` |
-
-**Success Response** `200 OK`:
-```json
-{
-  "success": true,
-  "responder": {
-    "unit_id": "POLICE-01",
-    "service_type": "police",
-    "phone_number": "+15551234567",
-    "location": { "lat": 37.7749, "lng": -122.4194 },
-    "status": "on-duty",
-    "last_ping": "2026-03-15T10:05:30Z",
-    "updated_at": "2026-03-15T10:05:30Z"
-  }
-}
-```
-
-**Error Responses**:
-| Status | Reason |
-|---|---|
-| `400` | `unit_id` is missing from the request body |
-| `500` | Database upsert error |
-
----
-
-## Gemini AI Analysis Schema
-
-The Gemini AI (`lib/gemini.js`) returns structured JSON after analyzing a call transcript:
-
-```typescript
-{
-  classification: "police" | "ambulance" | "fire" | "multiple",
-  severity: "critical" | "high" | "medium" | "low",
-  summary: string,                   // 1-2 sentence incident description
-  recommendedDispatch: string[],     // e.g. ["police", "ambulance"]
-  estimatedResponseNeeded: "immediate" | "urgent" | "standard",
-  notes: string                      // Additional context for dispatchers
-}
-```
+`details` is omitted when empty.
+
+| Error code             | DomainError HTTP status | gRPC code                   | Gateway gRPC fallback HTTP status |
+| ---------------------- | ----------------------- | --------------------------- | --------------------------------- |
+| `VALIDATION_ERROR`     | `400`                   | `INVALID_ARGUMENT` (`3`)    | `400`                             |
+| `UNAUTHORIZED`         | `401`                   | `UNAUTHENTICATED` (`16`)    | `401`                             |
+| `FORBIDDEN`            | `403`                   | `PERMISSION_DENIED` (`7`)   | `403`                             |
+| `NOT_FOUND`            | `404`                   | `NOT_FOUND` (`5`)           | `404`                             |
+| `CONFLICT`             | `409`                   | `ALREADY_EXISTS` (`6`)      | `409`                             |
+| `IDEMPOTENCY_CONFLICT` | `409`                   | `ALREADY_EXISTS` (`6`)      | `409`                             |
+| `VERSION_CONFLICT`     | `409`                   | `ABORTED` (`10`)            | `409`                             |
+| `PRECONDITION_FAILED`  | `412`                   | `FAILED_PRECONDITION` (`9`) | `409`                             |
+| `RATE_LIMITED`         | `429`                   | `RESOURCE_EXHAUSTED` (`8`)  | `429`                             |
+| `NOT_IMPLEMENTED`      | N/A                     | `UNIMPLEMENTED` (`12`)      | `501`                             |
+| `PROVIDER_UNAVAILABLE` | `503`                   | `UNAVAILABLE` (`14`)        | `503`                             |
+| `TIMEOUT`              | `504`                   | `DEADLINE_EXCEEDED` (`4`)   | `504`                             |
+| `INTERNAL_ERROR`       | `500`                   | `INTERNAL` (`13`)           | `500`                             |
+
+Note: in-process `DomainError('PRECONDITION_FAILED')` returns `412`, while a gRPC `FAILED_PRECONDITION` error mapped by `grpc-error-mapper.ts` returns `409`.
+
+Malformed JSON bodies return `400 VALIDATION_ERROR`, and unmatched routes return `404 NOT_FOUND`.
+
+## WebSocket endpoints
+
+`realtime-gateway` enforces `Origin` validation against `ALLOWED_ORIGINS` (CSWSH protection) on every HTTP upgrade before checking route credentials. Failed upgrades return HTTP `400`, `401`, `403`, `404`, `500`, or `503` with a JSON error body.
+
+| Route                               | Auth                                                                     | Allowed roles or scope                     | Room key                        | Redis Pub/Sub channel                    |
+| ----------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------ | ------------------------------- | ---------------------------------------- |
+| `/ws/admin`                         | `orbit_admin_jwt` cookie                                                 | `admin`, `dispatcher`, `supervisor`        | `jurisdiction:<jurisdictionId>` | `orbit:rt:jurisdiction:<jurisdictionId>` |
+| `/ws/responder?unitId=<unitId>`     | `orbit_admin_jwt` cookie                                                 | `responder` (validated `unitId`)           | `unit:<unitId>`                 | `orbit:rt:unit:<unitId>`                 |
+| `/ws/track/:incidentId?token=<jwt>` | HS256 tracking capability token (`token` or `trackingToken` query param) | `scope: "tracking"`, matching `incidentId` | `tracking:<incidentId>`         | `orbit:rt:incident:<incidentId>`         |
+
+### Server event types
+
+All WebSocket server frames are validated against `WsServerEventSchema` (`backend/packages/contracts/src/ws/events.ts`) and carry a monotonic `seq` number and ISO `timestamp`:
+
+- `incident.delta`: `{ type, jurisdictionId, incidentId, version, seq, timestamp, incident }`
+- `map.delta`: `{ type, jurisdictionId, seq, timestamp, updates }`
+- `assignment.delta`: `{ type, unitId, assignmentId, incidentId, status, seq, timestamp, callerLocation? }`
+- `tracking.delta`: `{ type, incidentId, incidentStatus, seq, timestamp, etaSeconds?, unitLocation?, polyline? }`
+- `heartbeat`: `{ type, seq, timestamp }` (default interval `25000ms`)
+
+The frontend client (`frontend/src/ws/client.ts`) tracks per-channel sequence watermarks, drops stale frames, and invokes `onGapDetected` when a sequence gap requires a snapshot resync.
+
+## gRPC services and RPCs
+
+Source definitions live under `backend/packages/proto/proto/`. Every service also implements `grpc.health.v1.Health` for readiness probes.
+
+| Service           | Package             | Default port      | RPCs                                                                                                 |
+| ----------------- | ------------------- | ----------------- | ---------------------------------------------------------------------------------------------------- |
+| `AuthService`     | `orbit.auth.v1`     | `50051`           | `LoginAdmin`, `RefreshSession`, `Logout`, `GetJwks`, `IssueTrackingToken`, `VerifyTrackingToken`     |
+| `IntakeService`   | `orbit.intake.v1`   | `50052`           | `CreateCallSession`, `IngestWebhook`                                                                 |
+| `IncidentService` | `orbit.incident.v1` | `50053`           | `ListIncidents`, `GetIncident`, `ApproveIncident`, `RejectIncident`, `ResolveIncident`               |
+| `DispatchService` | `orbit.dispatch.v1` | `50054`           | `TriggerDispatch`, `AcknowledgeAssignment`, `GetActiveAssignment`                                    |
+| `LocationService` | `orbit.location.v1` | `50055`           | `IngestLocation`, `FindNearestFreeCandidates`, `ComputeRouteEta`, `SetResponderDuty`, `NearbyPlaces` |
+| `Health`          | `grpc.health.v1`    | All gRPC services | `Check`, `Watch`                                                                                     |
+
+Gateway sets a default gRPC deadline of `1500ms` (`GRPC_DEFAULT_DEADLINE_MS`).
