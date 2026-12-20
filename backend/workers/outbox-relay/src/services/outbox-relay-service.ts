@@ -1,7 +1,7 @@
 import {
   DomainEventV1Schema,
   SQS_QUEUE_NAMES,
-  getTargetQueueForEvent,
+  getTargetQueuesForEvent,
   type DomainEventV1,
   type SqsQueueName,
 } from '@orbit/contracts';
@@ -68,7 +68,7 @@ export interface OutboxRelayServiceOptions {
 interface ValidatedBatchItem {
   readonly claimed: ClaimedOutboxEvent;
   readonly event: DomainEventV1;
-  readonly targetQueue: SqsQueueName;
+  readonly targetQueues: readonly SqsQueueName[];
 }
 
 interface InvalidSchemaItem {
@@ -101,11 +101,13 @@ function groupByTargetQueue(
   const grouped = new Map<SqsQueueName, ValidatedBatchItem[]>();
 
   for (const item of items) {
-    const existing = grouped.get(item.targetQueue);
-    if (existing !== undefined) {
-      existing.push(item);
-    } else {
-      grouped.set(item.targetQueue, [item]);
+    for (const targetQueue of item.targetQueues) {
+      const existing = grouped.get(targetQueue);
+      if (existing !== undefined) {
+        existing.push(item);
+      } else {
+        grouped.set(targetQueue, [item]);
+      }
     }
   }
 
@@ -178,7 +180,7 @@ export class OutboxRelayService {
         exhaustedValidItems.push({
           claimed,
           event: parsed.data,
-          targetQueue: SQS_QUEUE_NAMES.DEAD_LETTER,
+          targetQueues: [SQS_QUEUE_NAMES.DEAD_LETTER],
         });
         continue;
       }
@@ -186,11 +188,17 @@ export class OutboxRelayService {
       validItems.push({
         claimed,
         event: parsed.data,
-        targetQueue: getTargetQueueForEvent(parsed.data),
+        targetQueues: getTargetQueuesForEvent(parsed.data),
       });
     }
 
     const validByQueue = groupByTargetQueue(validItems);
+    const requiredQueueCounts = new Map<string, number>();
+    const succeededQueueCounts = new Map<string, number>();
+    for (const item of validItems) {
+      requiredQueueCounts.set(item.claimed.id, item.targetQueues.length);
+      succeededQueueCounts.set(item.claimed.id, 0);
+    }
 
     const publishedIds: string[] = [];
     const releasedIds: string[] = [];
@@ -198,8 +206,20 @@ export class OutboxRelayService {
 
     for (const [queue, items] of validByQueue) {
       const outcome = await this.publishQueueGroup(queue, items, abortSignal);
-      publishedIds.push(...outcome.succeededIds);
-      releasedIds.push(...outcome.failedIds);
+      for (const id of outcome.succeededIds) {
+        succeededQueueCounts.set(id, (succeededQueueCounts.get(id) ?? 0) + 1);
+      }
+    }
+
+    for (const item of validItems) {
+      const id = item.claimed.id;
+      const required = requiredQueueCounts.get(id) ?? 0;
+      const succeeded = succeededQueueCounts.get(id) ?? 0;
+      if (required > 0 && succeeded === required) {
+        publishedIds.push(id);
+      } else {
+        releasedIds.push(id);
+      }
     }
 
     if (publishedIds.length > 0) {

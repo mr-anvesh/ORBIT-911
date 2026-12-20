@@ -664,12 +664,24 @@ export class NotificationRouter {
       throw error;
     }
 
+    const dedupKey = event.eventId;
     const deliveries: DeliveryOutcome[] = [];
     let degraded = false;
 
     for (const message of plan.notifications) {
+      const channelKey = `${dedupKey}:channel:${message.channel}`;
+      const channelAcquired = await this.dedupStore.tryAcquire(channelKey);
+      if (!channelAcquired) {
+        this.logger?.info(
+          { eventId: event.eventId, eventType: event.eventType, channel: message.channel },
+          'Skipped already-delivered notification channel'
+        );
+        continue;
+      }
+
       const outcome = await this.dispatchWithBreaker(message);
       if (outcome.status === 'degraded' || outcome.status === 'failed') {
+        await this.dedupStore.release?.(channelKey);
         degraded = true;
       }
       deliveries.push(outcome);

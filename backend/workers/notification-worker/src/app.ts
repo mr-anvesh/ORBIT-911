@@ -137,6 +137,16 @@ export function createNotificationWorker(
       ...(options.config.sesEndpoint !== undefined
         ? { sesEndpoint: options.config.sesEndpoint }
         : {}),
+      awsRegion: options.config.awsRegion,
+      ...(options.config.awsAccessKeyId !== undefined
+        ? { awsAccessKeyId: options.config.awsAccessKeyId }
+        : {}),
+      ...(options.config.awsSecretAccessKey !== undefined
+        ? { awsSecretAccessKey: options.config.awsSecretAccessKey }
+        : {}),
+      ...(options.config.awsSessionToken !== undefined
+        ? { awsSessionToken: options.config.awsSessionToken }
+        : {}),
       ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
       logger,
     });

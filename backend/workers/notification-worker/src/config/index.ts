@@ -68,6 +68,10 @@ export const NotificationWorkerEnvSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     SQS_REGION: z.string().trim().min(1).default(DEFAULT_SQS_REGION),
+    AWS_REGION: z.string().trim().min(1).default(DEFAULT_SQS_REGION),
+    AWS_ACCESS_KEY_ID: optionalNonEmptyString,
+    AWS_SECRET_ACCESS_KEY: optionalNonEmptyString,
+    AWS_SESSION_TOKEN: optionalNonEmptyString,
     SQS_ENDPOINT: optionalHttpUrl,
     SQS_BASE_QUEUE_URL: optionalHttpUrl,
     REDIS_URL: optionalRedisUrl,
@@ -107,6 +111,10 @@ export const NotificationWorkerEnvSchema = z
 export interface NotificationWorkerConfig {
   readonly nodeEnv: 'development' | 'test' | 'production';
   readonly sqsRegion: string;
+  readonly awsRegion: string;
+  readonly awsAccessKeyId: string | undefined;
+  readonly awsSecretAccessKey: string | undefined;
+  readonly awsSessionToken: string | undefined;
   readonly sqsEndpoint: string | undefined;
   readonly sqsBaseQueueUrl: string | undefined;
   readonly redisUrl: string | undefined;
@@ -133,6 +141,10 @@ export function loadNotificationWorkerConfig(
   return Object.freeze({
     nodeEnv: parsed.NODE_ENV,
     sqsRegion: parsed.SQS_REGION,
+    awsRegion: parsed.AWS_REGION,
+    awsAccessKeyId: parsed.AWS_ACCESS_KEY_ID,
+    awsSecretAccessKey: parsed.AWS_SECRET_ACCESS_KEY,
+    awsSessionToken: parsed.AWS_SESSION_TOKEN,
     sqsEndpoint: parsed.SQS_ENDPOINT,
     sqsBaseQueueUrl: parsed.SQS_BASE_QUEUE_URL,
     redisUrl: parsed.REDIS_URL,

@@ -1177,25 +1177,18 @@ describe('@orbit/location-service gRPC microservice', () => {
     });
     expect(await repository.resolveResponderServiceType(guardedUnit)).toBe('police');
 
-    // CompositeLocationRepository rejects hijack before invoking upsert
+    // CompositeLocationRepository uses a single atomic conditional upsert and rejects hijack when 0 rows return
     const observedAt = new Date('2026-12-20T00:00:00.000Z');
+    const findUniqueMock = vi.fn();
     const upsertMock = vi.fn();
+    const queryRawMock = vi.fn(async <T>(): Promise<T> => [] as unknown as T);
     const prismaStub: LocationPrismaClient = {
       responder: {
-        findUnique: async () => ({
-          id: RESPONDER_A,
-          unitId: guardedUnit,
-          jurisdictionId: JURISDICTION_ID,
-          serviceType: 'police',
-          phoneNumber: '+15551112222',
-          status: 'on-duty',
-          createdAt: observedAt,
-          updatedAt: observedAt,
-        }),
+        findUnique: findUniqueMock,
         upsert: upsertMock,
         findMany: async () => [],
       },
-      $queryRaw: async <T>(): Promise<T> => [] as unknown as T,
+      $queryRaw: queryRawMock,
       $executeRaw: async () => 0,
     };
 
@@ -1229,6 +1222,48 @@ describe('@orbit/location-service gRPC microservice', () => {
       })
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
+    expect(findUniqueMock).not.toHaveBeenCalled();
+    expect(upsertMock).not.toHaveBeenCalled();
+    expect(queryRawMock).toHaveBeenCalledTimes(2);
+    const sqlQuery = queryRawMock.mock.calls[0]?.[0] as { readonly sql?: string } | undefined;
+    expect(sqlQuery?.sql).toContain('ON CONFLICT (unit_id) DO UPDATE');
+    expect(sqlQuery?.sql).toContain('WHERE responders.id = EXCLUDED.id');
+    expect(sqlQuery?.sql).toContain('AND responders.jurisdiction_id = EXCLUDED.jurisdiction_id');
+    expect(sqlQuery?.sql).toContain('RETURNING');
+
+    // Valid atomic upsert returns mapped ResponderRecord without findUnique/upsert calls
+    queryRawMock.mockResolvedValueOnce([
+      {
+        id: RESPONDER_A,
+        unit_id: guardedUnit,
+        jurisdiction_id: JURISDICTION_ID,
+        service_type: 'police',
+        phone_number: '+15551112222',
+        status: 'on-duty',
+        created_at: observedAt,
+        updated_at: observedAt,
+      },
+    ]);
+
+    const updated = await composite.upsertResponderDuty({
+      responderId: RESPONDER_A,
+      unitId: guardedUnit,
+      jurisdictionId: JURISDICTION_ID,
+      serviceType: 'police',
+      phoneNumber: '+15551112222',
+      status: 'on-duty',
+      updatedAt: observedAt,
+    });
+    expect(updated).toEqual({
+      responderId: RESPONDER_A,
+      unitId: guardedUnit,
+      jurisdictionId: JURISDICTION_ID,
+      serviceType: 'police',
+      phoneNumber: '+15551112222',
+      status: 'on-duty',
+      updatedAt: observedAt,
+    });
+    expect(findUniqueMock).not.toHaveBeenCalled();
     expect(upsertMock).not.toHaveBeenCalled();
   });
 });

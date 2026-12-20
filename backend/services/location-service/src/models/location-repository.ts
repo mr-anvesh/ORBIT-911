@@ -409,15 +409,26 @@ function parseDutyStatusFromDb(raw: string): LocationDutyStatus {
   return 'off-duty';
 }
 
-function mapResponderRow(row: PrismaResponder): ResponderRecord {
+interface UpsertedResponderRow {
+  readonly id: string;
+  readonly unit_id: string;
+  readonly jurisdiction_id: string;
+  readonly service_type: string;
+  readonly phone_number: string | null;
+  readonly status: string;
+  readonly created_at: Date | string;
+  readonly updated_at: Date | string;
+}
+
+function mapUpsertedResponderRow(row: UpsertedResponderRow): ResponderRecord {
   return {
     responderId: parseResponderId(row.id),
-    unitId: parseUnitId(row.unitId),
-    jurisdictionId: parseJurisdictionId(row.jurisdictionId),
-    serviceType: ServiceTypeSchema.parse(row.serviceType),
-    phoneNumber: row.phoneNumber,
+    unitId: parseUnitId(row.unit_id),
+    jurisdictionId: parseJurisdictionId(row.jurisdiction_id),
+    serviceType: ServiceTypeSchema.parse(row.service_type),
+    phoneNumber: row.phone_number,
     status: parseDutyStatusFromDb(row.status),
-    updatedAt: row.updatedAt,
+    updatedAt: row.updated_at instanceof Date ? row.updated_at : new Date(row.updated_at),
   };
 }
 
@@ -441,38 +452,38 @@ export class CompositeLocationRepository implements LocationRepository {
   }
 
   public async upsertResponderDuty(input: UpsertResponderDutyInput): Promise<ResponderRecord> {
-    const existing = await this.prisma.responder.findUnique({
-      where: { unitId: input.unitId },
-    });
+    const rows = await this.prisma.$queryRaw<UpsertedResponderRow[]>(
+      Prisma.sql`
+        INSERT INTO responders (id, unit_id, jurisdiction_id, service_type, phone_number, status, updated_at)
+        VALUES (
+          ${input.responderId}::uuid,
+          ${input.unitId},
+          ${input.jurisdictionId}::uuid,
+          ${input.serviceType},
+          ${input.phoneNumber ?? null},
+          ${input.status},
+          ${input.updatedAt}
+        )
+        ON CONFLICT (unit_id) DO UPDATE SET
+          service_type = EXCLUDED.service_type,
+          phone_number = COALESCE(EXCLUDED.phone_number, responders.phone_number),
+          status = EXCLUDED.status,
+          updated_at = EXCLUDED.updated_at
+        WHERE responders.id = EXCLUDED.id
+          AND responders.jurisdiction_id = EXCLUDED.jurisdiction_id
+        RETURNING id, unit_id, jurisdiction_id, service_type, phone_number, status, created_at, updated_at
+      `
+    );
 
-    if (
-      existing !== null &&
-      (existing.id !== input.responderId || existing.jurisdictionId !== input.jurisdictionId)
-    ) {
+    const row = rows[0];
+    if (row === undefined) {
       throw new DomainError({
         code: 'FORBIDDEN',
         message: 'Responder does not own the requested unitId',
       });
     }
 
-    const row = await this.prisma.responder.upsert({
-      where: { unitId: input.unitId },
-      create: {
-        id: input.responderId,
-        unitId: input.unitId,
-        jurisdictionId: input.jurisdictionId,
-        serviceType: input.serviceType,
-        phoneNumber: input.phoneNumber ?? null,
-        status: input.status,
-      },
-      update: {
-        serviceType: input.serviceType,
-        ...(input.phoneNumber !== undefined ? { phoneNumber: input.phoneNumber } : {}),
-        status: input.status,
-      },
-    });
-
-    const record = mapResponderRow(row);
+    const record = mapUpsertedResponderRow(row);
     this.cacheServiceType(record.unitId, record.serviceType);
     this.cacheResponderIdentity(record.responderId, {
       unitId: record.unitId,
