@@ -64,25 +64,35 @@ const OptionalJurisdictionIdSchema = z.preprocess(
   JurisdictionIdSchema.optional()
 );
 
-const GatewayEnvSchema = z.object({
-  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
-  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  CORS_ALLOWED_ORIGINS: CorsAllowedOriginsSchema,
-  REDIS_URL: OptionalNonEmptyStringSchema,
-  AUTH_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50051'),
-  INTAKE_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50052'),
-  INCIDENT_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50053'),
-  DISPATCH_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50054'),
-  LOCATION_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50055'),
-  JWT_ISSUER: z.string().trim().min(1).default(DEFAULT_JWT_ISSUER),
-  JWT_AUDIENCE: z.string().trim().min(1).default(DEFAULT_JWT_AUDIENCE),
-  TRACKING_TOKEN_SECRET: OptionalTrackingTokenSecretSchema,
-  DEFAULT_JURISDICTION_ID: OptionalJurisdictionIdSchema,
-  GRPC_DEFAULT_DEADLINE_MS: z.coerce.number().int().positive().default(1500),
-  RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
-  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
-  VAPI_WEBHOOK_SECRET: OptionalNonEmptyStringSchema,
-});
+const GatewayEnvSchema = z
+  .object({
+    PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    CORS_ALLOWED_ORIGINS: CorsAllowedOriginsSchema,
+    REDIS_URL: OptionalNonEmptyStringSchema,
+    AUTH_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50051'),
+    INTAKE_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50052'),
+    INCIDENT_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50053'),
+    DISPATCH_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50054'),
+    LOCATION_SERVICE_ADDR: z.string().trim().min(1).default('127.0.0.1:50055'),
+    JWT_ISSUER: z.string().trim().min(1).default(DEFAULT_JWT_ISSUER),
+    JWT_AUDIENCE: z.string().trim().min(1).default(DEFAULT_JWT_AUDIENCE),
+    TRACKING_TOKEN_SECRET: OptionalTrackingTokenSecretSchema,
+    DEFAULT_JURISDICTION_ID: OptionalJurisdictionIdSchema,
+    GRPC_DEFAULT_DEADLINE_MS: z.coerce.number().int().positive().default(1500),
+    RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(100),
+    RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
+    VAPI_WEBHOOK_SECRET: OptionalNonEmptyStringSchema,
+  })
+  .superRefine((env, ctx) => {
+    if (env.NODE_ENV === 'production' && env.VAPI_WEBHOOK_SECRET === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['VAPI_WEBHOOK_SECRET'],
+        message: 'VAPI_WEBHOOK_SECRET must be configured when NODE_ENV is production',
+      });
+    }
+  });
 
 export interface GatewayConfig {
   readonly port: number;

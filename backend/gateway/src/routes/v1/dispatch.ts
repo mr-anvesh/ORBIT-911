@@ -8,6 +8,8 @@ import {
 import { requireRole } from '@orbit/auth-middleware';
 import { TriggerDispatchRequestSchema } from '@orbit/contracts';
 import {
+  AcknowledgeAssignmentBodySchema,
+  AssignmentIdParamSchema,
   IncidentIdParamSchema,
   type DomainController,
 } from '../../controllers/domain-controller.js';
@@ -31,6 +33,24 @@ function attachHeaderIdempotencyKey(req: Request, _res: Response, next: NextFunc
     req.body = { ...req.body, idempotencyKey: headerKey };
   }
   next();
+}
+
+/**
+ * Mounts `/v1/dispatch` HTTP endpoints (e.g. assignment acknowledgement).
+ */
+export function createDispatchAssignmentRoutes(deps: DispatchRoutesDeps): Router {
+  const router = Router();
+
+  router.post(
+    '/assignments/:assignmentId/ack',
+    deps.requireCookieAuth,
+    requireRole('responder', 'admin', 'supervisor'),
+    validateParams(AssignmentIdParamSchema),
+    validateBody(AcknowledgeAssignmentBodySchema),
+    deps.controller.acknowledgeAssignment
+  );
+
+  return router;
 }
 
 /**

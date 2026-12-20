@@ -1,10 +1,12 @@
+import { requireGrpcClaims } from '@orbit/auth-middleware';
 import type { Logger, ServiceMetrics } from '@orbit/observability';
-import { authV1, healthV1, type Server } from '@orbit/proto';
+import { GrpcStatus, authV1, createGrpcError, healthV1, type Server } from '@orbit/proto';
 import type { AuthController } from '../controllers/auth-controller.js';
 import { wrapUnaryHandler } from '../middleware/grpc-error-mapper.js';
 
 export const AUTH_SERVICE_NAME = 'orbit.auth.v1.AuthService';
 export const HEALTH_SERVICE_NAME = 'grpc.health.v1.Health';
+const TRACKING_TOKEN_ISSUER_ROLES = ['admin', 'dispatcher', 'supervisor'] as const;
 
 export interface RegisterAuthRoutesOptions {
   readonly server: Server;
@@ -54,7 +56,16 @@ export function registerAuthRoutes(options: RegisterAuthRoutesOptions): void {
     ),
     issueTrackingToken: wrapUnaryHandler(
       { serviceName: AUTH_SERVICE_NAME, methodName: 'IssueTrackingToken', logger, metrics },
-      (call) => controller.issueTrackingToken(call.request)
+      async (call) => {
+        const claims = requireGrpcClaims(call.metadata, TRACKING_TOKEN_ISSUER_ROLES);
+        if (claims.jurisdictionId !== call.request.jurisdictionId) {
+          throw createGrpcError(
+            GrpcStatus.PERMISSION_DENIED,
+            'Caller jurisdiction does not match tracking token jurisdiction'
+          );
+        }
+        return controller.issueTrackingToken(call.request);
+      }
     ),
     verifyTrackingToken: wrapUnaryHandler(
       { serviceName: AUTH_SERVICE_NAME, methodName: 'VerifyTrackingToken', logger, metrics },

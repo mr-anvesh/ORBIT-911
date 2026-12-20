@@ -54,6 +54,12 @@ async function startServer(): Promise<void> {
         })
       : undefined;
 
+  if (config.nodeEnv === 'production') {
+    logger.warn(
+      'No responder unit ownership resolver configured; /ws/responder upgrades without a verified unitId claim will be rejected with 403'
+    );
+  }
+
   const app = createRealtimeGatewayApp({
     config,
     subscriber,

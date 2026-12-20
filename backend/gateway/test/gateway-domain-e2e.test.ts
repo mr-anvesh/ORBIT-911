@@ -2,7 +2,7 @@ import { SignJWT } from 'jose';
 import request from 'supertest';
 import { Writable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { requireGrpcClaims } from '@orbit/auth-middleware';
+import { INTERNAL_SERVICE_TOKEN_HEADER, requireGrpcClaims } from '@orbit/auth-middleware';
 import {
   InMemoryAuthRepository,
   createAuthGrpcApp,
@@ -43,16 +43,22 @@ import {
 } from '../../services/intake-service/src/app.js';
 import { createGatewayApp } from '../src/app.js';
 import { loadGatewayConfig } from '../src/config/index.js';
-import { createGatewayGrpcClients, type GatewayGrpcClients } from '../src/services/grpc-clients.js';
+import {
+  buildGrpcCallMetadata,
+  createGatewayGrpcClients,
+  type GatewayGrpcClients,
+} from '../src/services/grpc-clients.js';
 
 const USER_ID = parseUserId('11111111-1111-4111-8111-111111111111');
 const RESPONDER_ID = parseResponderId('77777777-7777-4777-8777-777777777777');
 const ASSIGNMENT_RELEASED_ID = parseAssignmentId('88888888-8888-4888-8888-888888888888');
 const ASSIGNMENT_ACTIVE_ID = parseAssignmentId('99999999-9999-4999-8999-999999999999');
 const JURISDICTION_ID = parseJurisdictionId('22222222-2222-4222-8222-222222222222');
+const OTHER_JURISDICTION_ID = parseJurisdictionId('22222222-2222-4222-8222-999999999999');
 const APPROVED_INCIDENT_ID = parseIncidentId('33333333-3333-4333-8333-333333333333');
 const REJECT_INCIDENT_ID = parseIncidentId('44444444-4444-4444-8444-444444444444');
 const DISPATCHED_INCIDENT_ID = parseIncidentId('55555555-5555-4555-8555-555555555555');
+const OTHER_JURISDICTION_INCIDENT_ID = parseIncidentId('66666666-6666-4666-8666-999999999999');
 const ADMIN_EMAIL = 'domain-e2e-admin@orbit.dev';
 const ADMIN_PASSWORD = 'correct-horse-battery-staple!';
 const ALLOWED_ORIGIN = 'https://console.orbit.dev';
@@ -166,6 +172,12 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
   }> = [];
   let activeAssignmentResponse: dispatchV1.GetActiveAssignmentResponse = { hasActive: false };
   const activeAssignmentCalls: Array<{ responderId: string; unitId: string }> = [];
+  const ackAssignmentCalls: Array<{
+    assignmentId: string;
+    responderId: string;
+    unitId: string;
+    status: string;
+  }> = [];
 
   const responderDuty = new Map<string, { status: string; serviceType: string }>();
   const responderSeq = new Map<string, number>();
@@ -230,8 +242,21 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
         aiSeverity: null,
         aiSummary: null,
         aiRecommendedDispatch: [],
+        callerLocation: null,
         createdAt: new Date('2026-12-20T00:02:00.000Z'),
         updatedAt: new Date('2026-12-20T00:02:00.000Z'),
+      }),
+      makeIncidentRecord({
+        id: OTHER_JURISDICTION_INCIDENT_ID,
+        jurisdictionId: OTHER_JURISDICTION_ID,
+        status: 'new',
+        aiStatus: 'pending',
+        aiClassification: null,
+        aiSeverity: null,
+        aiSummary: null,
+        aiRecommendedDispatch: [],
+        createdAt: new Date('2026-12-20T00:00:30.000Z'),
+        updatedAt: new Date('2026-12-20T00:00:30.000Z'),
       }),
       makeIncidentRecord({
         id: DISPATCHED_INCIDENT_ID,
@@ -292,8 +317,9 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
             dispatchOperationId: '66666666-6666-4666-8666-666666666666',
             coverage: (services.length > 0 ? services : ['fire']).map((serviceType, idx) => ({
               serviceType,
-              status: 'assigned',
-              assignedUnitId: `${serviceType.toUpperCase()}-0${idx + 1}`,
+              status: serviceType === 'ambulance' ? 'uncovered' : 'assigned',
+              assignedUnitId:
+                serviceType === 'ambulance' ? '' : `${serviceType.toUpperCase()}-0${idx + 1}`,
             })),
           };
           dispatchOperations.set(key, created);
@@ -304,8 +330,30 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
       },
       acknowledgeAssignment(call, callback) {
         try {
-          requireGrpcClaims(call.metadata);
-          callback(null, {});
+          const claims = requireGrpcClaims(call.metadata);
+          ackAssignmentCalls.push({
+            assignmentId: call.request.assignmentId,
+            responderId: call.request.responderId,
+            unitId: call.request.unitId,
+            status: call.request.status,
+          });
+          callback(null, {
+            assignment: {
+              assignmentId: call.request.assignmentId,
+              incidentId: DISPATCHED_INCIDENT_ID,
+              responderId: claims.userId,
+              unitId: call.request.unitId,
+              serviceType: 'fire',
+              status: call.request.status || 'acknowledged',
+              createdAt: '2026-12-20T00:01:30.000Z',
+              releasedAt: '',
+              incidentLat: 37.7749,
+              incidentLng: -122.4194,
+              incidentAddress: '1 Market St, San Francisco, CA',
+              incidentSummary: 'Active structure fire',
+              aiSeverity: 'high',
+            },
+          });
         } catch (error) {
           callback(toGrpcError(error), null);
         }
@@ -547,6 +595,17 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
     const listRes = await request(gatewayApp).get('/v1/incidents').set('Cookie', adminCookie);
     expect(listRes.status).toBe(200);
     expect(listRes.body.incidents).toHaveLength(3);
+    expect(listRes.body.nextCursor).toBeNull();
+    const pendingListIncident = listRes.body.incidents.find(
+      (entry: { id: string }) => entry.id === REJECT_INCIDENT_ID
+    );
+    expect(pendingListIncident).toMatchObject({
+      id: REJECT_INCIDENT_ID,
+      aiClassification: null,
+      aiSeverity: null,
+      aiSummary: null,
+      callerLocation: null,
+    });
 
     const getRes = await request(gatewayApp)
       .get(`/v1/incidents/${APPROVED_INCIDENT_ID}`)
@@ -554,6 +613,30 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
     expect(getRes.status).toBe(200);
     expect(getRes.body.incident.id).toBe(APPROVED_INCIDENT_ID);
     expect(getRes.body.incident.version).toBe(1);
+    expect(getRes.body.incident.correlationId).toBeNull();
+    expect(getRes.body.incident.adminNotes).toBeNull();
+
+    const pendingDetailRes = await request(gatewayApp)
+      .get(`/v1/incidents/${REJECT_INCIDENT_ID}`)
+      .set('Cookie', adminCookie);
+    expect(pendingDetailRes.status).toBe(200);
+    expect(pendingDetailRes.body.incident).toMatchObject({
+      id: REJECT_INCIDENT_ID,
+      aiClassification: null,
+      aiSeverity: null,
+      aiSummary: null,
+      correlationId: null,
+      callerLocation: null,
+    });
+
+    const dispatchedDetailRes = await request(gatewayApp)
+      .get(`/v1/incidents/${DISPATCHED_INCIDENT_ID}`)
+      .set('Cookie', adminCookie);
+    expect(dispatchedDetailRes.status).toBe(200);
+    const activeAssignmentSummary = dispatchedDetailRes.body.incident.assignments.find(
+      (entry: { id: string }) => entry.id === ASSIGNMENT_ACTIVE_ID
+    );
+    expect(activeAssignmentSummary.releasedAt).toBeNull();
 
     const approveRes = await request(gatewayApp)
       .post(`/v1/incidents/${APPROVED_INCIDENT_ID}/approve`)
@@ -598,11 +681,13 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
       .set('Origin', ALLOWED_ORIGIN)
       .set('Cookie', adminCookie)
       .set('Idempotency-Key', idempotencyKey)
-      .send({ expectedIncidentVersion: 2, services: ['fire'] });
+      .send({ expectedIncidentVersion: 2, services: ['fire', 'ambulance'] });
     expect(firstRes.status).toBe(200);
     expect(firstRes.body.dispatchOperationId).toBe('66666666-6666-4666-8666-666666666666');
+    expect(firstRes.body.incidentId).toBe(APPROVED_INCIDENT_ID);
     expect(firstRes.body.coverage).toEqual([
       { serviceType: 'fire', status: 'assigned', assignedUnitId: 'FIRE-01' },
+      { serviceType: 'ambulance', status: 'uncovered', assignedUnitId: null },
     ]);
 
     const replayRes = await request(gatewayApp)
@@ -1015,5 +1100,111 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
         },
       });
     expect(vapiRes.status).toBe(202);
+  });
+
+  it('acknowledges assignments via /v1/dispatch/assignments/:id/ack and /v1/responders/me/assignments/:id/ack', async () => {
+    const dispatchAckRes = await request(gatewayApp)
+      .post(`/v1/dispatch/assignments/${ASSIGNMENT_ACTIVE_ID}/ack`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .set('x-unit-id', 'FIRE-ACTIVE-02')
+      .send({ status: 'acknowledged' });
+    expect(dispatchAckRes.status).toBe(200);
+    expect(dispatchAckRes.body.assignment).toMatchObject({
+      assignmentId: ASSIGNMENT_ACTIVE_ID,
+      incidentId: DISPATCHED_INCIDENT_ID,
+      unitId: 'FIRE-ACTIVE-02',
+      status: 'acknowledged',
+    });
+
+    const responderAckRes = await request(gatewayApp)
+      .post(`/v1/responders/me/assignments/${ASSIGNMENT_ACTIVE_ID}/ack`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ unitId: 'FIRE-ACTIVE-02', status: 'en_route' });
+    expect(responderAckRes.status).toBe(200);
+    expect(responderAckRes.body.assignment).toMatchObject({
+      assignmentId: ASSIGNMENT_ACTIVE_ID,
+      unitId: 'FIRE-ACTIVE-02',
+      status: 'en_route',
+    });
+
+    expect(ackAssignmentCalls).toHaveLength(2);
+    expect(ackAssignmentCalls[0]).toEqual({
+      assignmentId: ASSIGNMENT_ACTIVE_ID,
+      responderId: USER_ID,
+      unitId: 'FIRE-ACTIVE-02',
+      status: 'acknowledged',
+    });
+    expect(ackAssignmentCalls[1]).toEqual({
+      assignmentId: ASSIGNMENT_ACTIVE_ID,
+      responderId: USER_ID,
+      unitId: 'FIRE-ACTIVE-02',
+      status: 'en_route',
+    });
+  });
+
+  it('rejects cross-jurisdiction and missing tracking token issuance, attaches internal token on unauthenticated RPCs, and fails closed without VAPI_WEBHOOK_SECRET in production', async () => {
+    // Finding #8: cross-jurisdiction & missing incident tracking token issuance
+    const crossJurisdictionRes = await request(gatewayApp)
+      .post(`/v1/auth/tracking/${OTHER_JURISDICTION_INCIDENT_ID}`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ ttlSeconds: 600 });
+    expect([403, 404]).toContain(crossJurisdictionRes.status);
+
+    const missingIncidentRes = await request(gatewayApp)
+      .post('/v1/auth/tracking/aaaaaaaa-aaaa-4aaa-8aaa-000000000000')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', adminCookie)
+      .send({ ttlSeconds: 600 });
+    expect(missingIncidentRes.status).toBe(404);
+
+    // Finding #1: buildGrpcCallMetadata attaches internal service token for unauthenticated RPCs
+    const previousSecret = process.env['INTERNAL_SERVICE_SECRET'];
+    process.env['INTERNAL_SERVICE_SECRET'] = 'test-internal-service-secret';
+    try {
+      const metadata = buildGrpcCallMetadata({ correlationId: 'corr-unauth-rpc-1' });
+      expect(metadata.get(INTERNAL_SERVICE_TOKEN_HEADER)).toEqual(['test-internal-service-secret']);
+    } finally {
+      if (previousSecret === undefined) {
+        delete process.env['INTERNAL_SERVICE_SECRET'];
+      } else {
+        process.env['INTERNAL_SERVICE_SECRET'] = previousSecret;
+      }
+    }
+
+    // Finding #16: production config rejects missing VAPI_WEBHOOK_SECRET
+    expect(() =>
+      loadGatewayConfig({
+        NODE_ENV: 'production',
+        CORS_ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+      })
+    ).toThrow(/VAPI_WEBHOOK_SECRET/);
+
+    // Finding #16: defense-in-depth runtime check fails closed if secret is unset in production
+    const prodConfigWithoutSecret = {
+      ...loadGatewayConfig({
+        NODE_ENV: 'test',
+        CORS_ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+      }),
+      nodeEnv: 'production' as const,
+      vapiWebhookSecret: undefined,
+    };
+    if (grpcClients === undefined) {
+      throw new Error('Expected grpcClients to be initialized');
+    }
+    const failClosedApp = createGatewayApp({
+      config: prodConfigWithoutSecret,
+      clients: grpcClients,
+      logger: createLogger({ service: 'gateway-vapi-fail-closed', level: 'silent' }),
+    });
+    const webhookRes = await request(failClosedApp).post('/v1/intake/webhooks/vapi').send({
+      type: 'end-of-call-report',
+      callId: 'call-prod-no-secret',
+      transcript: 'Fire on 5th street',
+    });
+    expect(webhookRes.status).toBe(401);
+    expect(webhookRes.body.error.code).toBe('UNAUTHORIZED');
   });
 });

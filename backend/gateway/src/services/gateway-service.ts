@@ -14,6 +14,7 @@ import {
   type AdminLoginRequest,
   type AdminSession,
   type ApproveIncidentRequest,
+  type AssignmentId,
   type CallerLocation,
   type ComputeRouteEtaRequest,
   type CorrelationId,
@@ -82,6 +83,77 @@ export interface ActiveAssignmentResult {
   readonly assignment: ResponderAssignmentView | null;
 }
 
+export interface NormalizedCallerLocation {
+  readonly lat: number;
+  readonly lng: number;
+  readonly address?: string;
+}
+
+export interface NormalizedIncidentAssignmentSummary {
+  readonly id: string;
+  readonly responderId: string;
+  readonly unitId: string;
+  readonly serviceType: string;
+  readonly status: string;
+  readonly createdAt: string;
+  readonly releasedAt: string | null;
+}
+
+export interface NormalizedIncidentSummary {
+  readonly id: string;
+  readonly jurisdictionId: string;
+  readonly callId: string | null;
+  readonly callerPhone: string | null;
+  readonly callerLocation: NormalizedCallerLocation | null;
+  readonly aiClassification: string | null;
+  readonly aiSeverity: string | null;
+  readonly aiSummary: string | null;
+  readonly aiRecommendedDispatch: readonly string[];
+  readonly aiStatus: string;
+  readonly status: string;
+  readonly version: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface NormalizedIncidentDetail extends NormalizedIncidentSummary {
+  readonly correlationId: string | null;
+  readonly transcript: string | null;
+  readonly aiNotes: string | null;
+  readonly adminNotes: string | null;
+  readonly dispatchLogJson: string;
+  readonly assignments: readonly NormalizedIncidentAssignmentSummary[];
+}
+
+export interface NormalizedListIncidentsResult {
+  readonly incidents: readonly NormalizedIncidentSummary[];
+  readonly nextCursor: string | null;
+  readonly hasMore: boolean;
+}
+
+export interface NormalizedIncidentMutationResult {
+  readonly incident: NormalizedIncidentDetail | null;
+}
+
+export interface NormalizedServiceCoverage {
+  readonly serviceType: string;
+  readonly status: string;
+  readonly assignedUnitId: string | null;
+}
+
+export interface NormalizedTriggerDispatchResult {
+  readonly dispatchOperationId: string;
+  readonly incidentId: string;
+  readonly coverage: readonly NormalizedServiceCoverage[];
+}
+
+export interface AcknowledgeAssignmentInput {
+  readonly assignmentId: AssignmentId;
+  readonly unitId: UnitId;
+  readonly status: string;
+  readonly acknowledgedAt: string;
+}
+
 export type TrackingAuthInput =
   | { readonly kind: 'trackingToken'; readonly token: string }
   | { readonly kind: 'caller'; readonly caller: AdminJwtClaims };
@@ -127,31 +199,126 @@ function buildSyntheticTrackingCaller(jurisdictionId: JurisdictionId): AdminJwtC
   };
 }
 
+function emptyToNull(value: string | undefined): string | null {
+  if (value === undefined) {
+    return null;
+  }
+  return value.trim().length > 0 ? value : null;
+}
+
+function normalizeCallerLocation(
+  location: incidentV1.CallerLocation | undefined
+): NormalizedCallerLocation | null {
+  if (location === undefined) {
+    return null;
+  }
+  return {
+    lat: location.lat,
+    lng: location.lng,
+    ...(location.address.trim().length > 0 ? { address: location.address } : {}),
+  };
+}
+
+function normalizeIncidentSummary(summary: incidentV1.IncidentSummary): NormalizedIncidentSummary {
+  return {
+    id: summary.id,
+    jurisdictionId: summary.jurisdictionId,
+    callId: emptyToNull(summary.callId),
+    callerPhone: emptyToNull(summary.callerPhone),
+    callerLocation: normalizeCallerLocation(summary.callerLocation),
+    aiClassification: emptyToNull(summary.aiClassification),
+    aiSeverity: emptyToNull(summary.aiSeverity),
+    aiSummary: emptyToNull(summary.aiSummary),
+    aiRecommendedDispatch: [...summary.aiRecommendedDispatch],
+    aiStatus: summary.aiStatus,
+    status: summary.status,
+    version: summary.version,
+    createdAt: summary.createdAt,
+    updatedAt: summary.updatedAt,
+  };
+}
+
+function normalizeIncidentDetail(detail: incidentV1.IncidentDetail): NormalizedIncidentDetail {
+  const correlationId = emptyToNull(
+    typeof detail === 'object' && detail !== null
+      ? (Object.getOwnPropertyDescriptor(detail, 'correlationId')?.value as string | undefined)
+      : undefined
+  );
+  return {
+    id: detail.id,
+    jurisdictionId: detail.jurisdictionId,
+    callId: emptyToNull(detail.callId),
+    correlationId,
+    callerPhone: emptyToNull(detail.callerPhone),
+    callerLocation: normalizeCallerLocation(detail.callerLocation),
+    transcript: emptyToNull(detail.transcript),
+    aiClassification: emptyToNull(detail.aiClassification),
+    aiSeverity: emptyToNull(detail.aiSeverity),
+    aiSummary: emptyToNull(detail.aiSummary),
+    aiRecommendedDispatch: [...detail.aiRecommendedDispatch],
+    aiNotes: emptyToNull(detail.aiNotes),
+    aiStatus: detail.aiStatus,
+    status: detail.status,
+    adminNotes: emptyToNull(detail.adminNotes),
+    dispatchLogJson: detail.dispatchLogJson,
+    version: detail.version,
+    createdAt: detail.createdAt,
+    updatedAt: detail.updatedAt,
+    assignments: detail.assignments.map((assignment) => ({
+      id: assignment.id,
+      responderId: assignment.responderId,
+      unitId: assignment.unitId,
+      serviceType: assignment.serviceType,
+      status: assignment.status,
+      createdAt: assignment.createdAt,
+      releasedAt: emptyToNull(assignment.releasedAt),
+    })),
+  };
+}
+
+function normalizeAssignmentDetail(
+  assignment: dispatchV1.AssignmentDetail
+): ResponderAssignmentView {
+  const hasLocation =
+    assignment.incidentLat !== 0 ||
+    assignment.incidentLng !== 0 ||
+    assignment.incidentAddress.trim().length > 0;
+
+  return {
+    assignmentId: assignment.assignmentId,
+    incidentId: assignment.incidentId,
+    unitId: assignment.unitId,
+    serviceType: assignment.serviceType,
+    status: assignment.status,
+    callerLocation: hasLocation
+      ? {
+          lat: assignment.incidentLat,
+          lng: assignment.incidentLng,
+          ...(assignment.incidentAddress.trim().length > 0
+            ? { address: assignment.incidentAddress }
+            : {}),
+        }
+      : null,
+    incidentSummary: emptyToNull(assignment.incidentSummary),
+    aiSeverity: emptyToNull(assignment.aiSeverity),
+    createdAt: assignment.createdAt,
+  };
+}
+
 function redactIncidentToTrackingSnapshot(
   incident: incidentV1.IncidentDetail
 ): TrackingSnapshotResult {
   const activeAssignment = incident.assignments.find(
     (entry) => entry.releasedAt.trim().length === 0
   );
-  const callerLocation =
-    incident.callerLocation !== undefined
-      ? {
-          lat: incident.callerLocation.lat,
-          lng: incident.callerLocation.lng,
-          ...(incident.callerLocation.address.trim().length > 0
-            ? { address: incident.callerLocation.address }
-            : {}),
-        }
-      : null;
 
   return {
     incidentId: incident.id,
     status: incident.status,
-    callerLocation,
-    aiClassification:
-      incident.aiClassification.trim().length > 0 ? incident.aiClassification : null,
-    aiSeverity: incident.aiSeverity.trim().length > 0 ? incident.aiSeverity : null,
-    aiSummary: incident.aiSummary.trim().length > 0 ? incident.aiSummary : null,
+    callerLocation: normalizeCallerLocation(incident.callerLocation),
+    aiClassification: emptyToNull(incident.aiClassification),
+    aiSeverity: emptyToNull(incident.aiSeverity),
+    aiSummary: emptyToNull(incident.aiSummary),
     etaSeconds: null,
     unitLocation: null,
     assignedUnitId: activeAssignment?.unitId ?? null,
@@ -424,6 +591,28 @@ export class GatewayService {
     },
     ctx: GrpcCallContext
   ): Promise<TrackingTokenResponse> {
+    if (this.clients.incident !== undefined) {
+      const incidentResponse = await this.clients.incident.getIncident(
+        {
+          incidentId: input.incidentId,
+          jurisdictionId: input.caller.jurisdictionId,
+        },
+        { ...ctx, caller: input.caller }
+      );
+      if (incidentResponse.incident === undefined) {
+        throw new DomainError({
+          code: 'NOT_FOUND',
+          message: 'Incident not found',
+        });
+      }
+      if (incidentResponse.incident.jurisdictionId !== input.caller.jurisdictionId) {
+        throw new DomainError({
+          code: 'FORBIDDEN',
+          message: 'Incident does not belong to caller jurisdiction',
+        });
+      }
+    }
+
     const response = await this.clients.auth.issueTrackingToken(
       {
         incidentId: input.incidentId,
@@ -537,33 +726,31 @@ export class GatewayService {
       return { assignment: null };
     }
 
-    const assignment = response.assignment;
-    const hasLocation =
-      assignment.incidentLat !== 0 ||
-      assignment.incidentLng !== 0 ||
-      assignment.incidentAddress.trim().length > 0;
+    return {
+      assignment: normalizeAssignmentDetail(response.assignment),
+    };
+  }
+
+  public async acknowledgeAssignment(
+    input: AcknowledgeAssignmentInput,
+    caller: AdminJwtClaims,
+    ctx: GrpcCallContext
+  ): Promise<ActiveAssignmentResult> {
+    const dispatch = requireServiceClient(this.clients.dispatch, 'DispatchService');
+    const response = await dispatch.acknowledgeAssignment(
+      {
+        assignmentId: input.assignmentId,
+        responderId: caller.sub,
+        unitId: input.unitId,
+        status: input.status,
+        acknowledgedAt: input.acknowledgedAt,
+      },
+      { ...ctx, caller, unitId: input.unitId }
+    );
 
     return {
-      assignment: {
-        assignmentId: assignment.assignmentId,
-        incidentId: assignment.incidentId,
-        unitId: assignment.unitId,
-        serviceType: assignment.serviceType,
-        status: assignment.status,
-        callerLocation: hasLocation
-          ? {
-              lat: assignment.incidentLat,
-              lng: assignment.incidentLng,
-              ...(assignment.incidentAddress.trim().length > 0
-                ? { address: assignment.incidentAddress }
-                : {}),
-            }
-          : null,
-        incidentSummary:
-          assignment.incidentSummary.trim().length > 0 ? assignment.incidentSummary : null,
-        aiSeverity: assignment.aiSeverity.trim().length > 0 ? assignment.aiSeverity : null,
-        createdAt: assignment.createdAt,
-      },
+      assignment:
+        response.assignment !== undefined ? normalizeAssignmentDetail(response.assignment) : null,
     };
   }
 
@@ -706,9 +893,9 @@ export class GatewayService {
     query: ListIncidentsQuery,
     caller: AdminJwtClaims,
     ctx: GrpcCallContext
-  ): Promise<incidentV1.ListIncidentsResponse> {
+  ): Promise<NormalizedListIncidentsResult> {
     const incident = requireServiceClient(this.clients.incident, 'IncidentService');
-    return incident.listIncidents(
+    const response = await incident.listIncidents(
       {
         jurisdictionId: query.jurisdictionId ?? caller.jurisdictionId,
         statuses: query.status !== undefined ? [query.status] : [],
@@ -717,21 +904,31 @@ export class GatewayService {
       },
       { ...ctx, caller }
     );
+
+    return {
+      incidents: response.incidents.map(normalizeIncidentSummary),
+      nextCursor: emptyToNull(response.nextCursor),
+      hasMore: response.hasMore,
+    };
   }
 
   public async getIncident(
     incidentId: IncidentId,
     caller: AdminJwtClaims,
     ctx: GrpcCallContext
-  ): Promise<incidentV1.GetIncidentResponse> {
+  ): Promise<NormalizedIncidentMutationResult> {
     const incident = requireServiceClient(this.clients.incident, 'IncidentService');
-    return incident.getIncident(
+    const response = await incident.getIncident(
       {
         incidentId,
         jurisdictionId: caller.jurisdictionId,
       },
       { ...ctx, caller }
     );
+
+    return {
+      incident: response.incident !== undefined ? normalizeIncidentDetail(response.incident) : null,
+    };
   }
 
   public async approveIncident(
@@ -739,9 +936,9 @@ export class GatewayService {
     body: ApproveIncidentRequest,
     caller: AdminJwtClaims,
     ctx: GrpcCallContext
-  ): Promise<incidentV1.ApproveIncidentResponse> {
+  ): Promise<NormalizedIncidentMutationResult> {
     const incident = requireServiceClient(this.clients.incident, 'IncidentService');
-    return incident.approveIncident(
+    const response = await incident.approveIncident(
       {
         incidentId,
         jurisdictionId: caller.jurisdictionId,
@@ -752,6 +949,10 @@ export class GatewayService {
       },
       { ...ctx, caller }
     );
+
+    return {
+      incident: response.incident !== undefined ? normalizeIncidentDetail(response.incident) : null,
+    };
   }
 
   public async rejectIncident(
@@ -759,9 +960,9 @@ export class GatewayService {
     body: RejectIncidentRequest,
     caller: AdminJwtClaims,
     ctx: GrpcCallContext
-  ): Promise<incidentV1.RejectIncidentResponse> {
+  ): Promise<NormalizedIncidentMutationResult> {
     const incident = requireServiceClient(this.clients.incident, 'IncidentService');
-    return incident.rejectIncident(
+    const response = await incident.rejectIncident(
       {
         incidentId,
         jurisdictionId: caller.jurisdictionId,
@@ -771,6 +972,10 @@ export class GatewayService {
       },
       { ...ctx, caller }
     );
+
+    return {
+      incident: response.incident !== undefined ? normalizeIncidentDetail(response.incident) : null,
+    };
   }
 
   public async resolveIncident(
@@ -778,9 +983,9 @@ export class GatewayService {
     body: ResolveIncidentRequest,
     caller: AdminJwtClaims,
     ctx: GrpcCallContext
-  ): Promise<incidentV1.ResolveIncidentResponse> {
+  ): Promise<NormalizedIncidentMutationResult> {
     const incident = requireServiceClient(this.clients.incident, 'IncidentService');
-    return incident.resolveIncident(
+    const response = await incident.resolveIncident(
       {
         incidentId,
         jurisdictionId: caller.jurisdictionId,
@@ -790,6 +995,10 @@ export class GatewayService {
       },
       { ...ctx, caller }
     );
+
+    return {
+      incident: response.incident !== undefined ? normalizeIncidentDetail(response.incident) : null,
+    };
   }
 
   public async triggerDispatch(
@@ -797,9 +1006,9 @@ export class GatewayService {
     body: TriggerDispatchRequest,
     caller: AdminJwtClaims,
     ctx: GrpcCallContext
-  ): Promise<dispatchV1.TriggerDispatchResponse> {
+  ): Promise<NormalizedTriggerDispatchResult> {
     const dispatch = requireServiceClient(this.clients.dispatch, 'DispatchService');
-    return dispatch.triggerDispatch(
+    const response = await dispatch.triggerDispatch(
       {
         incidentId,
         services: body.services ?? [],
@@ -809,6 +1018,16 @@ export class GatewayService {
       },
       { ...ctx, caller }
     );
+
+    return {
+      dispatchOperationId: response.dispatchOperationId,
+      incidentId,
+      coverage: response.coverage.map((entry) => ({
+        serviceType: entry.serviceType,
+        status: entry.status,
+        assignedUnitId: emptyToNull(entry.assignedUnitId),
+      })),
+    };
   }
 
   public async ingestLocation(

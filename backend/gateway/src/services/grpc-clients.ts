@@ -1,4 +1,4 @@
-import { createGrpcClaimsMetadata } from '@orbit/auth-middleware';
+import { attachInternalServiceToken, createGrpcClaimsMetadata } from '@orbit/auth-middleware';
 import type { AdminJwtClaims, NearbyPlacesRequest, UnitId } from '@orbit/contracts';
 import {
   authV1,
@@ -164,10 +164,12 @@ export function buildGrpcCallMetadata(ctx: GrpcCallContext): Metadata {
     );
   }
 
-  return createOrbitMetadata({
-    correlationId: ctx.correlationId,
-    ...(ctx.traceparent !== undefined ? { traceparent: ctx.traceparent } : {}),
-  });
+  return attachInternalServiceToken(
+    createOrbitMetadata({
+      correlationId: ctx.correlationId,
+      ...(ctx.traceparent !== undefined ? { traceparent: ctx.traceparent } : {}),
+    })
+  );
 }
 
 function invokeUnaryRpc<TReq, TRes>(

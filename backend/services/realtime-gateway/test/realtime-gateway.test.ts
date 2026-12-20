@@ -28,6 +28,7 @@ import {
 } from '@orbit/redis';
 import {
   InMemoryPubSubBroker,
+  RealtimeAuthService,
   WS_OPCODES,
   WsFrameDecoder,
   computeWebSocketAcceptKey,
@@ -90,6 +91,7 @@ async function openRawWs(options: {
   path: string;
   origin?: string | null;
   cookie?: string;
+  headers?: Record<string, string>;
 }): Promise<RawWsClient | UpgradeFailure> {
   const key = randomBytes(16).toString('base64');
   const expectedAccept = computeWebSocketAcceptKey(key);
@@ -99,6 +101,7 @@ async function openRawWs(options: {
     Upgrade: 'websocket',
     'Sec-WebSocket-Key': key,
     'Sec-WebSocket-Version': '13',
+    ...options.headers,
   };
   if (options.origin !== null) {
     headers['Origin'] = options.origin ?? ALLOWED_ORIGIN;
@@ -356,12 +359,14 @@ describe('@orbit/realtime-gateway', () => {
     sub: string;
     role: UserRole;
     jurisdictionId: string;
+    unitId?: string;
   }): Promise<string> {
     return new SignJWT({
       email: `${params.role}@orbit.local`,
       role: params.role,
       jurisdictionId: params.jurisdictionId,
       jti: randomBytes(12).toString('hex'),
+      ...(params.unitId !== undefined ? { unitId: params.unitId } : {}),
     })
       .setProtectedHeader({ alg: 'RS256', kid: 'test-rsa-1' })
       .setSubject(params.sub)
@@ -887,6 +892,167 @@ describe('@orbit/realtime-gateway', () => {
     expect(isUpgradeFailure(wrongIncident)).toBe(true);
     if (isUpgradeFailure(wrongIncident)) {
       expect(wrongIncident.statusCode).toBe(403);
+    }
+
+    // RS256 tracking token missing jurisdictionId -> 401
+    const missingJurisdictionToken = await new SignJWT({
+      incidentId: INCIDENT_1,
+      scope: 'tracking',
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: 'test-rsa-1' })
+      .setSubject(`tracking:${INCIDENT_1}`)
+      .setIssuer(DEFAULT_JWT_ISSUER)
+      .setAudience(DEFAULT_JWT_AUDIENCE)
+      .setIssuedAt()
+      .setExpirationTime('1h')
+      .sign(privateKey);
+
+    const missingJurisdictionRes = await openRawWs({
+      port,
+      path: `/ws/track/${INCIDENT_1}?token=${encodeURIComponent(missingJurisdictionToken)}`,
+    });
+    expect(isUpgradeFailure(missingJurisdictionRes)).toBe(true);
+    if (isUpgradeFailure(missingJurisdictionRes)) {
+      expect(missingJurisdictionRes.statusCode).toBe(401);
+    }
+
+    // AuthenticatedWsSession preserves jurisdictionId for valid RS256 tracking tokens
+    const authResult = await app.authService.authenticateUpgrade(
+      {
+        headers: { origin: ALLOWED_ORIGIN },
+      } as http.IncomingMessage,
+      { kind: 'tracking', incidentId: INCIDENT_1 },
+      new URLSearchParams({ token: rsTrackingToken })
+    );
+    expect(authResult.ok).toBe(true);
+    if (authResult.ok && authResult.session.kind === 'tracking') {
+      expect(authResult.session.jurisdictionId).toBe(JURISDICTION_A);
+    }
+  });
+
+  it('enforces responder unit ownership in production and rejects unitId mismatches with 403', async () => {
+    const responderToken = await signAdminJwt({
+      sub: USER_RESPONDER_1,
+      role: 'responder',
+      jurisdictionId: JURISDICTION_A,
+    });
+
+    // Header x-orbit-unit-id mismatch against query unitId -> 403
+    const headerMismatch = await openRawWs({
+      port,
+      path: `/ws/responder?unitId=${UNIT_1}`,
+      cookie: `orbit_admin_jwt=${encodeURIComponent(responderToken)}`,
+      headers: { 'x-orbit-unit-id': UNIT_2 },
+    });
+    expect(isUpgradeFailure(headerMismatch)).toBe(true);
+    if (isUpgradeFailure(headerMismatch)) {
+      expect(headerMismatch.statusCode).toBe(403);
+    }
+
+    const verifier = createJwksVerifier({
+      getJwks: async () => jwks,
+      issuer: DEFAULT_JWT_ISSUER,
+      audience: DEFAULT_JWT_AUDIENCE,
+    });
+
+    // Production mode without resolveResponderUnitId fails closed with 403
+    const prodApp = createRealtimeGatewayApp({
+      config: loadRealtimeGatewayConfig({
+        NODE_ENV: 'production',
+        PORT: '0',
+        ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+        TRACKING_TOKEN_SECRET: TRACKING_SECRET,
+      }),
+      subscriber: new InMemoryPubSubBroker().createSubscriber(),
+      jwksVerifier: verifier,
+      logger: createLogger({ service: 'realtime-prod-test', level: 'silent' }),
+      autoStartHeartbeat: false,
+    });
+    await new Promise<void>((resolve) => {
+      prodApp.server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const prodPort = (prodApp.server.address() as AddressInfo).port;
+    try {
+      const denied = await openRawWs({
+        port: prodPort,
+        path: `/ws/responder?unitId=${UNIT_2}`,
+        cookie: `orbit_admin_jwt=${encodeURIComponent(responderToken)}`,
+      });
+      expect(isUpgradeFailure(denied)).toBe(true);
+      if (isUpgradeFailure(denied)) {
+        expect(denied.statusCode).toBe(403);
+      }
+
+      // A verified JWT unitId claim allows matching unit and rejects mismatch
+      const unitClaimVerifier = {
+        verifyAdminJwt: async () => {
+          const base = await verifier.verifyAdminJwt(responderToken);
+          return { ...base, unitId: UNIT_1 } as typeof base;
+        },
+        verifyTrackingToken: verifier.verifyTrackingToken.bind(verifier),
+      };
+      const claimAuth = await new RealtimeAuthService({
+        nodeEnv: 'production',
+        allowedOrigins: [ALLOWED_ORIGIN],
+        adminJwtVerifier: unitClaimVerifier,
+      }).authenticateUpgrade(
+        {
+          headers: {
+            origin: ALLOWED_ORIGIN,
+            cookie: `orbit_admin_jwt=${encodeURIComponent(responderToken)}`,
+          },
+        } as http.IncomingMessage,
+        { kind: 'responder', unitId: UNIT_2 },
+        new URLSearchParams({ unitId: UNIT_2 })
+      );
+      expect(claimAuth.ok).toBe(false);
+      if (!claimAuth.ok) {
+        expect(claimAuth.statusCode).toBe(403);
+      }
+    } finally {
+      await prodApp.close();
+    }
+
+    // With resolveResponderUnitId, mismatched requested unitId is rejected with 403
+    const resolvedApp = createRealtimeGatewayApp({
+      config: loadRealtimeGatewayConfig({
+        NODE_ENV: 'production',
+        PORT: '0',
+        ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+        TRACKING_TOKEN_SECRET: TRACKING_SECRET,
+      }),
+      subscriber: new InMemoryPubSubBroker().createSubscriber(),
+      jwksVerifier: verifier,
+      resolveResponderUnitId: async () => UNIT_1,
+      logger: createLogger({ service: 'realtime-resolver-test', level: 'silent' }),
+      autoStartHeartbeat: false,
+    });
+    await new Promise<void>((resolve) => {
+      resolvedApp.server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const resolvedPort = (resolvedApp.server.address() as AddressInfo).port;
+    try {
+      const mismatched = await openRawWs({
+        port: resolvedPort,
+        path: `/ws/responder?unitId=${UNIT_2}`,
+        cookie: `orbit_admin_jwt=${encodeURIComponent(responderToken)}`,
+      });
+      expect(isUpgradeFailure(mismatched)).toBe(true);
+      if (isUpgradeFailure(mismatched)) {
+        expect(mismatched.statusCode).toBe(403);
+      }
+
+      const matched = await openRawWs({
+        port: resolvedPort,
+        path: `/ws/responder?unitId=${UNIT_1}`,
+        cookie: `orbit_admin_jwt=${encodeURIComponent(responderToken)}`,
+      });
+      expect(isUpgradeFailure(matched)).toBe(false);
+      if (!isUpgradeFailure(matched)) {
+        matched.destroy();
+      }
+    } finally {
+      await resolvedApp.close();
     }
   });
 });

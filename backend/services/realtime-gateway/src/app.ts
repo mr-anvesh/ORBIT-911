@@ -121,6 +121,7 @@ export function createRealtimeGatewayApp(
 
   const jwksVerifier = options.jwksVerifier;
   const authService = new RealtimeAuthService({
+    nodeEnv: options.config.nodeEnv,
     allowedOrigins: options.config.allowedOrigins,
     adminJwtCookieName: options.config.adminJwtCookieName,
     ...(jwksVerifier !== undefined
