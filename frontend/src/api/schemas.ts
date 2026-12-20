@@ -116,7 +116,7 @@ export type CreateCallSessionResponse = z.infer<typeof CreateCallSessionResponse
 export const ManualIntakeResponseSchema = z.object({
   incidentId: z.string().min(1),
   status: IncidentStatusSchema,
-  trackingToken: z.string().min(16).optional(),
+  trackingToken: z.preprocess(emptyStringToUndefined, z.string().min(16).optional()),
   deduplicated: z.boolean().optional(),
 });
 export type ManualIntakeResponse = z.infer<typeof ManualIntakeResponseSchema>;

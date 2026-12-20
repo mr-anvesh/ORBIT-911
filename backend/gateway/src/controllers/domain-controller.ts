@@ -313,7 +313,7 @@ export function createDomainController(
         body.unitId ??
         (headerUnitId !== undefined && headerUnitId.length > 0
           ? parseUnitId(headerUnitId)
-          : parseUnitId(caller.sub));
+          : (caller.unitId ?? parseUnitId(caller.sub)));
       const status = body.status ?? (body.accepted === false ? 'cancelled' : 'acknowledged');
       const acknowledgedAt = body.acknowledgedAt ?? new Date().toISOString();
 
@@ -337,7 +337,7 @@ export function createDomainController(
       const unitId =
         headerUnitId !== undefined && headerUnitId.length > 0
           ? parseUnitId(headerUnitId)
-          : parseUnitId(caller.sub);
+          : (caller.unitId ?? parseUnitId(caller.sub));
 
       const response = await gatewayService.ingestLocation(
         body,

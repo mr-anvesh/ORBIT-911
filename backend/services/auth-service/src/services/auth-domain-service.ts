@@ -5,6 +5,7 @@ import {
   parseUserId,
   type IncidentId,
   type JurisdictionId,
+  type UnitId,
   type UserId,
   type UserRole,
 } from '@orbit/contracts';
@@ -114,14 +115,28 @@ export class AuthDomainService {
     return this.dummyHashPromise;
   }
 
+  private async resolveResponderUnitId(user: {
+    readonly id: UserId;
+    readonly role: UserRole;
+  }): Promise<UnitId | undefined> {
+    if (user.role !== 'responder' || this.repository.findResponderUnitId === undefined) {
+      return undefined;
+    }
+    return this.repository.findResponderUnitId(user.id);
+  }
+
   private async issueSessionTokens(user: AuthenticatedAdminUser): Promise<AuthTokenBundle> {
     const currentMs = this.nowMs();
     const nowSec = Math.floor(currentMs / 1000);
+    const unitId = await this.resolveResponderUnitId(user);
     const accessToken = await signAdminAccessJwt({
       keyPair: this.keyPair,
       issuer: this.config.jwtIssuer,
       audience: this.config.jwtAudience,
-      user,
+      user: {
+        ...user,
+        ...(unitId !== undefined ? { unitId } : {}),
+      },
       ttlSeconds: this.config.accessTokenTtlSeconds,
       nowSec,
     });
@@ -230,6 +245,7 @@ export class AuthDomainService {
         }
 
         const nowSec = Math.floor(currentMs / 1000);
+        const unitId = await this.resolveResponderUnitId(rotation.user);
         const accessToken = await signAdminAccessJwt({
           keyPair: this.keyPair,
           issuer: this.config.jwtIssuer,
@@ -239,6 +255,7 @@ export class AuthDomainService {
             email: rotation.user.email,
             role: rotation.user.role,
             jurisdictionId: rotation.user.jurisdictionId,
+            ...(unitId !== undefined ? { unitId } : {}),
           },
           ttlSeconds: this.config.accessTokenTtlSeconds,
           nowSec,

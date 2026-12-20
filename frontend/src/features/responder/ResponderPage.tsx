@@ -167,7 +167,11 @@ export function ResponderPage() {
     setErrorMessage(null);
     setIsAcknowledging(true);
     try {
-      const result = await apiClient.acknowledgeAssignment(assignment.assignmentId);
+      const resolvedUnitId = assignment.unitId.trim() || unitId.trim();
+      const result = await apiClient.acknowledgeAssignment(
+        assignment.assignmentId,
+        resolvedUnitId.length > 0 ? { unitId: resolvedUnitId } : {}
+      );
       setAssignment((prev) => {
         if (!prev) {
           return result.assignment;

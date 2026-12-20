@@ -1,4 +1,4 @@
-import { requireGrpcClaims } from '@orbit/auth-middleware';
+import { requireGrpcClaims, verifyInternalServiceToken } from '@orbit/auth-middleware';
 import type { Logger, ServiceMetrics } from '@orbit/observability';
 import { GrpcStatus, authV1, createGrpcError, healthV1, type Server } from '@orbit/proto';
 import type { AuthController } from '../controllers/auth-controller.js';
@@ -40,15 +40,24 @@ export function registerAuthRoutes(options: RegisterAuthRoutesOptions): void {
   const authHandlers: authV1.AuthServiceServer = {
     loginAdmin: wrapUnaryHandler(
       { serviceName: AUTH_SERVICE_NAME, methodName: 'LoginAdmin', logger, metrics },
-      (call) => controller.loginAdmin(call.request)
+      async (call) => {
+        verifyInternalServiceToken(call.metadata);
+        return controller.loginAdmin(call.request);
+      }
     ),
     refreshSession: wrapUnaryHandler(
       { serviceName: AUTH_SERVICE_NAME, methodName: 'RefreshSession', logger, metrics },
-      (call) => controller.refreshSession(call.request)
+      async (call) => {
+        verifyInternalServiceToken(call.metadata);
+        return controller.refreshSession(call.request);
+      }
     ),
     logout: wrapUnaryHandler(
       { serviceName: AUTH_SERVICE_NAME, methodName: 'Logout', logger, metrics },
-      (call) => controller.logout(call.request)
+      async (call) => {
+        verifyInternalServiceToken(call.metadata);
+        return controller.logout(call.request);
+      }
     ),
     getJwks: wrapUnaryHandler(
       { serviceName: AUTH_SERVICE_NAME, methodName: 'GetJwks', logger, metrics },

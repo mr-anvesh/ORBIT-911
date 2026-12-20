@@ -1,8 +1,12 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createGrpcClaimsMetadata, createJwksVerifier } from '@orbit/auth-middleware';
-import { parseIncidentId, parseJurisdictionId, parseUserId } from '@orbit/contracts';
+import {
+  INTERNAL_SERVICE_TOKEN_HEADER,
+  createGrpcClaimsMetadata,
+  createJwksVerifier,
+} from '@orbit/auth-middleware';
+import { parseIncidentId, parseJurisdictionId, parseUnitId, parseUserId } from '@orbit/contracts';
 import { createLogger } from '@orbit/observability';
 import {
   GrpcStatus,
@@ -600,5 +604,183 @@ describe('@orbit/auth-service gRPC microservice', () => {
     });
     expect(reused).toEqual({ status: 'revoked_reuse', userId: USER_ID });
     expect(sessions.every((s) => s.revokedAt !== null)).toBe(true);
+  });
+
+  it('embeds unitId claim in RS256 JWT when responder record exists on login and refresh', async () => {
+    const responderId = parseUserId('99999999-9999-4999-8999-999999999999');
+    const responderEmail = 'unit1@orbit.dev';
+    const unitId = parseUnitId('UNIT-RESPONDER-01');
+    const passwordHash = await hashPassword(VALID_PASSWORD, config.bcryptRounds);
+
+    repository.seedAdmin({
+      id: responderId,
+      jurisdictionId: JURISDICTION_ID,
+      email: responderEmail,
+      passwordHash,
+      role: 'responder',
+      isActive: true,
+    });
+    repository.seedResponderUnitId(responderId, unitId);
+
+    const loginRes = await unaryCall(authClient.loginAdmin.bind(authClient), {
+      email: responderEmail,
+      password: VALID_PASSWORD,
+      userAgent: 'vitest',
+      ipAddress: '127.0.0.1',
+    });
+
+    const verifier = createJwksVerifier({
+      getJwks: async () => unaryCall(authClient.getJwks.bind(authClient), {}),
+      issuer: config.jwtIssuer,
+      audience: config.jwtAudience,
+    });
+
+    const loginClaims = await verifier.verifyAdminJwt(loginRes.accessToken);
+    expect(loginClaims.role).toBe('responder');
+    expect(loginClaims.unitId).toBe(unitId);
+
+    const refreshRes = await unaryCall(authClient.refreshSession.bind(authClient), {
+      refreshToken: loginRes.refreshToken,
+      userAgent: 'vitest',
+      ipAddress: '127.0.0.1',
+    });
+    const refreshClaims = await verifier.verifyAdminJwt(refreshRes.accessToken);
+    expect(refreshClaims.role).toBe('responder');
+    expect(refreshClaims.unitId).toBe(unitId);
+
+    const prismaRepo = new PrismaAuthRepository({
+      adminUser: {
+        findFirst: async () => null,
+        findUnique: async () => null,
+      },
+      responder: {
+        findUnique: async (args) => {
+          expect(args).toEqual({ where: { id: responderId }, select: { unitId: true } });
+          return { unitId };
+        },
+      },
+      refreshSession: {
+        create: async () => {
+          throw new Error('unexpected');
+        },
+        updateMany: async () => ({ count: 0 }),
+      },
+      $transaction: async () => {
+        throw new Error('unexpected');
+      },
+    });
+    expect(await prismaRepo.findResponderUnitId(responderId)).toBe(unitId);
+  });
+
+  it('rejects unauthenticated loginAdmin, refreshSession, and logout RPCs when INTERNAL_SERVICE_SECRET is set', async () => {
+    const previousSecret = process.env['INTERNAL_SERVICE_SECRET'];
+    const secret = 'auth-internal-service-secret-test';
+    process.env['INTERNAL_SERVICE_SECRET'] = secret;
+    try {
+      const invalidMetadata = new Metadata();
+      invalidMetadata.set(INTERNAL_SERVICE_TOKEN_HEADER, 'wrong-secret');
+
+      const validMetadata = new Metadata();
+      validMetadata.set(INTERNAL_SERVICE_TOKEN_HEADER, secret);
+
+      await expect(
+        unaryCall(authClient.loginAdmin.bind(authClient), {
+          email: ADMIN_EMAIL,
+          password: VALID_PASSWORD,
+          userAgent: 'vitest',
+          ipAddress: '127.0.0.1',
+        })
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      await expect(
+        unaryCall(
+          authClient.loginAdmin.bind(authClient),
+          {
+            email: ADMIN_EMAIL,
+            password: VALID_PASSWORD,
+            userAgent: 'vitest',
+            ipAddress: '127.0.0.1',
+          },
+          invalidMetadata
+        )
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      await expect(
+        unaryCall(authClient.refreshSession.bind(authClient), {
+          refreshToken: 'some-refresh-token',
+          userAgent: 'vitest',
+          ipAddress: '127.0.0.1',
+        })
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      await expect(
+        unaryCall(
+          authClient.refreshSession.bind(authClient),
+          {
+            refreshToken: 'some-refresh-token',
+            userAgent: 'vitest',
+            ipAddress: '127.0.0.1',
+          },
+          invalidMetadata
+        )
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      await expect(
+        unaryCall(authClient.logout.bind(authClient), {
+          refreshToken: 'some-refresh-token',
+          userId: '',
+        })
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      await expect(
+        unaryCall(
+          authClient.logout.bind(authClient),
+          {
+            refreshToken: 'some-refresh-token',
+            userId: '',
+          },
+          invalidMetadata
+        )
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      const loginOk = await unaryCall(
+        authClient.loginAdmin.bind(authClient),
+        {
+          email: ADMIN_EMAIL,
+          password: VALID_PASSWORD,
+          userAgent: 'vitest',
+          ipAddress: '127.0.0.1',
+        },
+        validMetadata
+      );
+      expect(loginOk.accessToken.split('.')).toHaveLength(3);
+
+      const refreshOk = await unaryCall(
+        authClient.refreshSession.bind(authClient),
+        {
+          refreshToken: loginOk.refreshToken,
+          userAgent: 'vitest',
+          ipAddress: '127.0.0.1',
+        },
+        validMetadata
+      );
+      expect(refreshOk.accessToken.split('.')).toHaveLength(3);
+
+      const logoutOk = await unaryCall(
+        authClient.logout.bind(authClient),
+        {
+          refreshToken: refreshOk.refreshToken,
+          userId: '',
+        },
+        validMetadata
+      );
+      expect(logoutOk.success).toBe(true);
+    } finally {
+      if (previousSecret === undefined) {
+        delete process.env['INTERNAL_SERVICE_SECRET'];
+      } else {
+        process.env['INTERNAL_SERVICE_SECRET'] = previousSecret;
+      }
+    }
   });
 });
