@@ -41,6 +41,7 @@ const GPS_RATE = Number(__ENV.GPS_RATE || '10000');
 const DURATION = __ENV.DURATION || '60s';
 const PRE_ALLOCATED_VUS = Number(__ENV.PRE_ALLOCATED_VUS || '500');
 const MAX_VUS = Number(__ENV.MAX_VUS || '3000');
+const SEQ_BASE = Number(__ENV.SEQ_BASE || String(Date.now()));
 
 const gpsLatencyMs = new Trend('orbit_gps_latency_ms', true);
 const gpsAccepted = new Counter('orbit_gps_accepted_total');
@@ -66,8 +67,8 @@ export const options = {
 };
 
 export default function () {
-  // Monotonic sequence per VU so location-service accepts every ping in order.
-  const seq = exec.vu.iterationInInstance + 1;
+  // Monotonic sequence per VU so location-service accepts every ping in order across runs.
+  const seq = SEQ_BASE + exec.vu.iterationInInstance + 1;
   const vuId = exec.vu.idInTest;
   const vuIndex = vuId - 1;
 
