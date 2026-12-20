@@ -853,17 +853,17 @@ describe('NotificationRouter', () => {
     const baseStore = new InMemoryNotificationDedupStore();
     let failedOnce = false;
     const flakyStore = {
-      async tryAcquire(key: string): Promise<boolean> {
+      async tryAcquire(key: string, token?: string): Promise<boolean> {
         if (!failedOnce && key.endsWith(':channel:sns')) {
           failedOnce = true;
           // Simulate Redis committing SET NX before the client timed out on the reply.
-          await baseStore.tryAcquire(key);
+          await baseStore.tryAcquire(key, token);
           throw new Error('Redis timeout after SET NX');
         }
-        return baseStore.tryAcquire(key);
+        return baseStore.tryAcquire(key, token);
       },
-      async release(key: string): Promise<void> {
-        await baseStore.release(key);
+      async release(key: string, token?: string): Promise<void> {
+        await baseStore.release(key, token);
       },
     };
 
@@ -921,6 +921,81 @@ describe('NotificationRouter', () => {
       type: 'assignment.delta',
       status: 'cancelled',
     });
+  });
+
+  it('does not delete an existing delivery marker on timeout and recovers initial event acquisition timeout', async () => {
+    const { client: publisher, published } = createFakePublisher();
+    let sesFailOnce = true;
+    const { dispatcher, sent } = createFakeDispatcher(async (message) => {
+      if (message.channel === 'ses' && sesFailOnce) {
+        sesFailOnce = false;
+        throw new Error('Transient SES failure');
+      }
+      return {
+        provider: message.channel,
+        messageId: `${message.channel}:${message.eventId}`,
+        dryRun: false,
+      };
+    });
+
+    const data = new Map<string, string>();
+    let timeoutInitialOnce = true;
+    let timeoutExistingSnsOnce = true;
+    const redisStore = new RedisNotificationDedupStore({
+      client: {
+        async set(key, value) {
+          const existed = data.has(key);
+          if (!existed) {
+            data.set(key, value);
+          }
+          if (timeoutInitialOnce && !key.includes(':rt:') && !key.includes(':channel:')) {
+            timeoutInitialOnce = false;
+            throw new Error('Initial event SET NX reply timeout');
+          }
+          if (timeoutExistingSnsOnce && key.endsWith(':channel:sns') && existed) {
+            timeoutExistingSnsOnce = false;
+            throw new Error('Existing SNS channel reply timeout');
+          }
+          return existed ? null : 'OK';
+        },
+        async del(key) {
+          return data.delete(key) ? 1 : 0;
+        },
+        async eval(_script, _numKeys, key, expectedToken) {
+          if (key !== undefined && data.get(key) === expectedToken) {
+            data.delete(key);
+            return 1;
+          }
+          return 0;
+        },
+      },
+    });
+
+    const router = new NotificationRouter({
+      publisher,
+      dispatcher,
+      dedupStore: redisStore,
+      nodeEnv: 'production',
+      dryRun: false,
+    });
+
+    const [event] = makeAllFiveEvents();
+    expect(event).toBeDefined();
+    if (event === undefined) {
+      return;
+    }
+
+    // 1. Initial event SET NX commits then times out -> owner-checked release allows retry.
+    await expect(router.route(event)).rejects.toThrow('Initial event SET NX reply timeout');
+    // 2. Retry publishes realtime + SNS (succeeds) + SES (fails transiently).
+    await expect(router.route(event)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    // 3. Next retry hits timeout on ALREADY-EXISTING SNS marker -> MUST NOT delete it.
+    await expect(router.route(event)).rejects.toThrow('Existing SNS channel reply timeout');
+    // 4. Final retry skips SNS and completes SES with ZERO duplicate SNS sends or realtime replays.
+    const finalResult = await router.route(event);
+    expect(finalResult.status).toBe('processed');
+    expect(sent.map((m) => m.channel)).toEqual(['sns', 'ses', 'ses']);
+    expect(published).toHaveLength(2);
   });
 });
 

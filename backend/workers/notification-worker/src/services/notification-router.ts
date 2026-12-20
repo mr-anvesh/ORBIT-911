@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   DomainError,
   WsServerEventSchema,
@@ -54,12 +55,15 @@ export function isNotificationEvent(event: DomainEventV1): event is Notification
   return NOTIFICATION_EVENT_TYPE_SET.has(event.eventType);
 }
 
+const RELEASE_IF_OWNER_LUA =
+  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
+
 /**
  * Idempotency store preventing duplicate notification fan-out for the same `eventId`.
  */
 export interface NotificationDedupStore {
-  tryAcquire(eventId: string): Promise<boolean>;
-  release?(eventId: string): Promise<void>;
+  tryAcquire(eventId: string, token?: string): Promise<boolean>;
+  release?(eventId: string, token?: string): Promise<void>;
 }
 
 export interface InMemoryNotificationDedupStoreOptions {
@@ -71,7 +75,7 @@ export interface InMemoryNotificationDedupStoreOptions {
  */
 export class InMemoryNotificationDedupStore implements NotificationDedupStore {
   private readonly maxEntries: number;
-  private readonly seen = new Set<string>();
+  private readonly seen = new Map<string, string>();
 
   public constructor(options: InMemoryNotificationDedupStoreOptions = {}) {
     const maxEntries = options.maxEntries ?? DEFAULT_DEDUP_MAX_ENTRIES;
@@ -84,24 +88,26 @@ export class InMemoryNotificationDedupStore implements NotificationDedupStore {
     this.maxEntries = maxEntries;
   }
 
-  public tryAcquire(eventId: string): Promise<boolean> {
+  public tryAcquire(eventId: string, token = '1'): Promise<boolean> {
     if (this.seen.has(eventId)) {
       return Promise.resolve(false);
     }
 
     if (this.seen.size >= this.maxEntries) {
-      const oldest = this.seen.values().next().value;
+      const oldest = this.seen.keys().next().value;
       if (oldest !== undefined) {
         this.seen.delete(oldest);
       }
     }
 
-    this.seen.add(eventId);
+    this.seen.set(eventId, token);
     return Promise.resolve(true);
   }
 
-  public release(eventId: string): Promise<void> {
-    this.seen.delete(eventId);
+  public release(eventId: string, token?: string): Promise<void> {
+    if (token === undefined || this.seen.get(eventId) === token) {
+      this.seen.delete(eventId);
+    }
     return Promise.resolve();
   }
 
@@ -119,6 +125,7 @@ export interface RedisDedupClient {
     setMode: 'NX'
   ): Promise<'OK' | null>;
   del(key: string): Promise<number>;
+  eval?(script: string, numberOfKeys: number, ...args: string[]): Promise<unknown>;
 }
 
 export interface RedisNotificationDedupStoreOptions {
@@ -148,13 +155,18 @@ export class RedisNotificationDedupStore implements NotificationDedupStore {
     this.keyPrefix = options.keyPrefix ?? REDIS_DEDUP_KEY_PREFIX;
   }
 
-  public async tryAcquire(eventId: string): Promise<boolean> {
-    const result = await this.client.set(this.keyFor(eventId), '1', 'EX', this.ttlSeconds, 'NX');
+  public async tryAcquire(eventId: string, token = '1'): Promise<boolean> {
+    const result = await this.client.set(this.keyFor(eventId), token, 'EX', this.ttlSeconds, 'NX');
     return result === 'OK';
   }
 
-  public async release(eventId: string): Promise<void> {
-    await this.client.del(this.keyFor(eventId));
+  public async release(eventId: string, token?: string): Promise<void> {
+    const key = this.keyFor(eventId);
+    if (token !== undefined && this.client.eval !== undefined) {
+      await this.client.eval(RELEASE_IF_OWNER_LUA, 1, key, token);
+      return;
+    }
+    await this.client.del(key);
   }
 
   private keyFor(eventId: string): string {
@@ -679,7 +691,27 @@ export class NotificationRouter {
       });
     }
 
-    const acquired = await this.dedupStore.tryAcquire(event.eventId);
+    const safeRelease = async (key: string, token: string): Promise<void> => {
+      try {
+        await this.dedupStore.release?.(key, token);
+      } catch (releaseError) {
+        this.logger?.warn(
+          { err: releaseError, key, eventId: event.eventId },
+          'Failed to release notification dedup key after error'
+        );
+      }
+    };
+
+    const eventToken = randomUUID();
+    let acquired: boolean;
+    try {
+      acquired = await this.dedupStore.tryAcquire(event.eventId, eventToken);
+    } catch (acquireError) {
+      // Ownership-checked release frees the key only if our SET NX committed before timeout.
+      await safeRelease(event.eventId, eventToken);
+      throw acquireError;
+    }
+
     if (!acquired) {
       this.logger?.info(
         { eventId: event.eventId, eventType: event.eventType },
@@ -695,17 +727,6 @@ export class NotificationRouter {
       };
     }
 
-    const safeRelease = async (key: string): Promise<void> => {
-      try {
-        await this.dedupStore.release?.(key);
-      } catch (releaseError) {
-        this.logger?.warn(
-          { err: releaseError, key, eventId: event.eventId },
-          'Failed to release notification dedup key after error'
-        );
-      }
-    };
-
     const plan = mapNotificationEvent(event, this.nextSeq());
     const publishedChannels: string[] = [];
     const dedupKey = event.eventId;
@@ -715,12 +736,12 @@ export class NotificationRouter {
     try {
       for (const target of plan.realtimeTargets) {
         const targetKey = `${dedupKey}:rt:${target.channel}`;
+        const targetToken = randomUUID();
         let targetAcquired: boolean;
         try {
-          targetAcquired = await this.dedupStore.tryAcquire(targetKey);
+          targetAcquired = await this.dedupStore.tryAcquire(targetKey, targetToken);
         } catch (acquireError) {
-          // Best-effort release in case Redis committed SET NX before timing out on reply.
-          await safeRelease(targetKey);
+          await safeRelease(targetKey, targetToken);
           throw acquireError;
         }
         if (!targetAcquired) {
@@ -730,19 +751,19 @@ export class NotificationRouter {
           await publishRealtimeEvent(this.publisher, target.channel, target.event);
           publishedChannels.push(target.channel);
         } catch (publishError) {
-          await safeRelease(targetKey);
+          await safeRelease(targetKey, targetToken);
           throw publishError;
         }
       }
 
       for (const message of plan.notifications) {
         const channelKey = `${dedupKey}:channel:${message.channel}`;
+        const channelToken = randomUUID();
         let channelAcquired: boolean;
         try {
-          channelAcquired = await this.dedupStore.tryAcquire(channelKey);
+          channelAcquired = await this.dedupStore.tryAcquire(channelKey, channelToken);
         } catch (acquireError) {
-          // Best-effort release in case Redis committed SET NX before timing out on reply.
-          await safeRelease(channelKey);
+          await safeRelease(channelKey, channelToken);
           throw acquireError;
         }
         if (!channelAcquired) {
@@ -755,13 +776,13 @@ export class NotificationRouter {
 
         const outcome = await this.dispatchWithBreaker(message);
         if (outcome.status === 'degraded' || outcome.status === 'failed') {
-          await safeRelease(channelKey);
+          await safeRelease(channelKey, channelToken);
           degraded = true;
         }
         deliveries.push(outcome);
       }
     } catch (error) {
-      await safeRelease(event.eventId);
+      await safeRelease(event.eventId, eventToken);
       throw error;
     }
 
@@ -769,7 +790,7 @@ export class NotificationRouter {
       const failedDeliveries = deliveries.filter(
         (d) => d.status === 'failed' || d.status === 'degraded'
       );
-      await this.dedupStore.release?.(event.eventId);
+      await safeRelease(event.eventId, eventToken);
       const summary = failedDeliveries
         .map((d) => `${d.channel}:${d.reason ?? d.status}`)
         .join(', ');
