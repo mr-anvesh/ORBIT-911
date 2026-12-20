@@ -71,8 +71,10 @@ resource "aws_db_instance" "postgres" {
 }
 
 # -----------------------------------------------------------------------------
-# ElastiCache Valkey Cluster Mode Enabled + TLS
+# ElastiCache Valkey Replication Group (Cluster Mode Disabled, Multi-AZ + TLS)
 # -----------------------------------------------------------------------------
+# Matches the default single-node ioredis client (no cluster sharding / MOVED
+# redirects). Automatic failover across Multi-AZ replicas preserves HA.
 
 resource "aws_elasticache_subnet_group" "valkey" {
   name       = "${local.name_prefix}-valkey-subnets"
@@ -82,7 +84,7 @@ resource "aws_elasticache_subnet_group" "valkey" {
 resource "aws_elasticache_parameter_group" "valkey" {
   name        = "${local.name_prefix}-valkey8"
   family      = "valkey8"
-  description = "ORBIT Valkey cluster parameters for GEO, Streams, and Pub/Sub."
+  description = "ORBIT Valkey replication group parameters for GEO, Streams, and Pub/Sub."
 
   parameter {
     name  = "maxmemory-policy"
@@ -101,8 +103,7 @@ resource "aws_elasticache_replication_group" "valkey" {
   parameter_group_name       = aws_elasticache_parameter_group.valkey.name
   subnet_group_name          = aws_elasticache_subnet_group.valkey.name
   security_group_ids         = [aws_security_group.valkey.id]
-  num_node_groups            = var.valkey_num_shards
-  replicas_per_node_group    = var.valkey_replicas_per_shard
+  num_cache_clusters         = var.valkey_num_cache_clusters
   automatic_failover_enabled = true
   multi_az_enabled           = var.valkey_multi_az
 

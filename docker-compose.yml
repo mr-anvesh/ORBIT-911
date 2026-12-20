@@ -1,11 +1,11 @@
 x-backend-env: &backend_db_env
-  DATABASE_URL: ${DATABASE_URL:-postgresql://orbit:orbit_dev_password@pgbouncer:5432/orbit?pgbouncer=true}
-  DIRECT_URL: ${DIRECT_URL:-postgresql://orbit:orbit_dev_password@postgres:5432/orbit}
+  DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql://orbit:orbit_dev_password@pgbouncer:5432/orbit?pgbouncer=true}
+  DIRECT_URL: ${DOCKER_DIRECT_DATABASE_URL:-postgresql://orbit:orbit_dev_password@postgres:5432/orbit}
 
 x-sqs-env: &backend_sqs_env
   SQS_REGION: ${SQS_REGION:-us-east-1}
-  SQS_ENDPOINT: ${SQS_ENDPOINT:-http://elasticmq:9324}
-  SQS_BASE_QUEUE_URL: ${SQS_BASE_QUEUE_URL:-http://elasticmq:9324/000000000000}
+  SQS_ENDPOINT: ${DOCKER_SQS_ENDPOINT:-http://elasticmq:9324}
+  SQS_BASE_QUEUE_URL: ${DOCKER_SQS_BASE_QUEUE_URL:-http://elasticmq:9324/000000000000}
   AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
   AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
 
@@ -77,11 +77,12 @@ services:
       args:
         SERVICE_PATH: backend/services/auth-service
     ports:
-      - "50051:50051"
+      - "127.0.0.1:50051:50051"
     environment:
       <<: *backend_db_env
       GRPC_HOST: 0.0.0.0
       GRPC_PORT: "50051"
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-orbit-local-dev-internal-secret-change-me}
       BCRYPT_ROUNDS: ${BCRYPT_ROUNDS:-12}
       JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-orbit-platform}
@@ -105,11 +106,13 @@ services:
       args:
         SERVICE_PATH: backend/services/intake-service
     ports:
-      - "50052:50052"
+      - "127.0.0.1:50052:50052"
     environment:
       <<: *backend_db_env
       GRPC_HOST: 0.0.0.0
       GRPC_PORT: "50052"
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-orbit-local-dev-internal-secret-change-me}
+      # Set to a seeded jurisdictions.id UUID to accept intake requests without explicit jurisdictionId
       DEFAULT_JURISDICTION_ID: ${DEFAULT_JURISDICTION_ID:-}
       TRACKING_TOKEN_SECRET: ${TRACKING_TOKEN_SECRET:-orbit-local-dev-tracking-secret-change-me}
       TRACKING_TOKEN_TTL_SECONDS: ${TRACKING_TOKEN_TTL_SECONDS:-86400}
@@ -129,11 +132,12 @@ services:
       args:
         SERVICE_PATH: backend/services/incident-service
     ports:
-      - "50053:50053"
+      - "127.0.0.1:50053:50053"
     environment:
       <<: *backend_db_env
       GRPC_HOST: 0.0.0.0
       GRPC_PORT: "50053"
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-orbit-local-dev-internal-secret-change-me}
       DEFAULT_PAGE_LIMIT: ${DEFAULT_PAGE_LIMIT:-25}
       MAX_PAGE_LIMIT: ${MAX_PAGE_LIMIT:-100}
     depends_on:
@@ -150,12 +154,13 @@ services:
       args:
         SERVICE_PATH: backend/services/location-service
     ports:
-      - "50055:50055"
+      - "127.0.0.1:50055:50055"
     environment:
       <<: *backend_db_env
       GRPC_HOST: 0.0.0.0
       GRPC_PORT: "50055"
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-orbit-local-dev-internal-secret-change-me}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
       ETA_CACHE_TTL_SECONDS: ${ETA_CACHE_TTL_SECONDS:-60}
       DEFAULT_CANDIDATE_RADIUS_METERS: ${DEFAULT_CANDIDATE_RADIUS_METERS:-25000}
@@ -179,11 +184,12 @@ services:
       args:
         SERVICE_PATH: backend/services/dispatch-service
     ports:
-      - "50054:50054"
+      - "127.0.0.1:50054:50054"
     environment:
       <<: *backend_db_env
       GRPC_HOST: 0.0.0.0
       GRPC_PORT: "50054"
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-orbit-local-dev-internal-secret-change-me}
       LOCATION_SERVICE_ADDR: location-service:50055
       ATTEMPT_DEADLINE_SECONDS: ${ATTEMPT_DEADLINE_SECONDS:-45}
       CANDIDATE_RADIUS_METERS: ${CANDIDATE_RADIUS_METERS:-25000}
@@ -209,15 +215,17 @@ services:
       NODE_ENV: ${NODE_ENV:-development}
       PORT: "4000"
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       AUTH_SERVICE_ADDR: auth-service:50051
       INTAKE_SERVICE_ADDR: intake-service:50052
       INCIDENT_SERVICE_ADDR: incident-service:50053
       DISPATCH_SERVICE_ADDR: dispatch-service:50054
       LOCATION_SERVICE_ADDR: location-service:50055
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-orbit-local-dev-internal-secret-change-me}
       JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-orbit-platform}
       TRACKING_TOKEN_SECRET: ${TRACKING_TOKEN_SECRET:-orbit-local-dev-tracking-secret-change-me}
+      # Set to a seeded jurisdictions.id UUID to accept intake requests without explicit jurisdictionId
       DEFAULT_JURISDICTION_ID: ${DEFAULT_JURISDICTION_ID:-}
       GRPC_DEFAULT_DEADLINE_MS: ${GRPC_DEFAULT_DEADLINE_MS:-1500}
       RATE_LIMIT_MAX_REQUESTS: ${RATE_LIMIT_MAX_REQUESTS:-100}
@@ -255,7 +263,7 @@ services:
       NODE_ENV: ${NODE_ENV:-development}
       HOST: 0.0.0.0
       PORT: "4010"
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       HEARTBEAT_INTERVAL_MS: ${HEARTBEAT_INTERVAL_MS:-25000}
       JWT_ISSUER: ${JWT_ISSUER:-orbit-auth}
@@ -307,7 +315,7 @@ services:
     environment:
       <<: [*backend_db_env, *backend_sqs_env]
       NODE_ENV: ${NODE_ENV:-development}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
@@ -378,7 +386,7 @@ services:
         SERVICE_PATH: backend/workers/location-sink-worker
     environment:
       <<: *backend_db_env
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       STREAM_NAME: ${LOCATION_STREAM_NAME:-orbit:stream:location_ingest}
       CONSUMER_GROUP: ${LOCATION_CONSUMER_GROUP:-location-sink}
       BATCH_SIZE: ${LOCATION_SINK_BATCH_SIZE:-100}
@@ -401,7 +409,7 @@ services:
     environment:
       <<: *backend_sqs_env
       NODE_ENV: ${NODE_ENV:-development}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       SNS_TOPIC_ARN: ${SNS_TOPIC_ARN:-}
       SES_FROM_EMAIL: ${SES_FROM_EMAIL:-}
       NOTIFICATIONS_DRY_RUN: ${NOTIFICATIONS_DRY_RUN:-false}

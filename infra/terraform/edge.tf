@@ -177,6 +177,29 @@ resource "aws_cloudfront_origin_access_control" "spa" {
   signing_protocol                  = "sigv4"
 }
 
+resource "aws_cloudfront_function" "spa_rewrite" {
+  name    = "${local.name_prefix}-spa-rewrite"
+  runtime = "cloudfront-js-2.0"
+  comment = "Rewrite extensionless SPA routes to /index.html without affecting /v1/* or /ws/* API errors."
+  publish = true
+  code    = <<-EOF
+    function handler(event) {
+      var request = event.request;
+      var uri = request.uri;
+      if (uri === '/' || uri === '') {
+        request.uri = '/index.html';
+        return request;
+      }
+      var lastSlash = uri.lastIndexOf('/');
+      var lastSegment = lastSlash >= 0 ? uri.slice(lastSlash + 1) : uri;
+      if (lastSegment.indexOf('.') === -1) {
+        request.uri = '/index.html';
+      }
+      return request;
+    }
+  EOF
+}
+
 resource "aws_cloudfront_distribution" "edge" {
   enabled             = true
   is_ipv6_enabled     = true
@@ -194,9 +217,10 @@ resource "aws_cloudfront_distribution" "edge" {
     origin_id   = "edge-alb"
 
     custom_origin_config {
-      http_port                = 80
-      https_port               = 443
-      origin_protocol_policy   = "https-only"
+      http_port  = 80
+      https_port = 443
+      # Use https-only once alb_certificate_arn activates the ALB HTTPS listener.
+      origin_protocol_policy   = var.alb_certificate_arn != "" ? "https-only" : "http-only"
       origin_ssl_protocols     = ["TLSv1.2"]
       origin_read_timeout      = 60
       origin_keepalive_timeout = 60
@@ -212,6 +236,13 @@ resource "aws_cloudfront_distribution" "edge" {
 
     # AWS managed CachingOptimized policy
     cache_policy_id = "658327ea-f89d-4fab-a63d-7e88639e58f6"
+
+    # Scoped SPA history fallback (/admin, /responder, /track/:id) on S3 behavior only
+    # so /v1/* and /ws/* continue returning genuine upstream 403/404 JSON responses.
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.spa_rewrite.arn
+    }
   }
 
   ordered_cache_behavior {
@@ -238,21 +269,6 @@ resource "aws_cloudfront_distribution" "edge" {
     # AWS managed CachingDisabled + AllViewerExceptHostHeader policies
     cache_policy_id          = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
     origin_request_policy_id = "b689b0a8-53d0-40ab-baf2-68738e2966ac"
-  }
-
-  # SPA history API fallback for client-side React Router paths (/admin, /responder, /track/:id)
-  custom_error_response {
-    error_code            = 403
-    response_code         = 200
-    response_page_path    = "/index.html"
-    error_caching_min_ttl = 0
-  }
-
-  custom_error_response {
-    error_code            = 404
-    response_code         = 200
-    response_page_path    = "/index.html"
-    error_caching_min_ttl = 0
   }
 
   restrictions {

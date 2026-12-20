@@ -134,16 +134,15 @@ variable "valkey_engine_version" {
   default     = "8.0"
 }
 
-variable "valkey_num_shards" {
-  description = "Number of Valkey cluster shards (node groups)."
+variable "valkey_num_cache_clusters" {
+  description = "Total nodes in the non-cluster Valkey replication group (1 primary + replicas)."
   type        = number
   default     = 2
-}
 
-variable "valkey_replicas_per_shard" {
-  description = "Number of read replicas per Valkey shard."
-  type        = number
-  default     = 1
+  validation {
+    condition     = var.valkey_num_cache_clusters >= 2
+    error_message = "At least 2 cache clusters are required for automatic failover and Multi-AZ."
+  }
 }
 
 variable "valkey_multi_az" {

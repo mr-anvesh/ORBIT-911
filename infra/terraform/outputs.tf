@@ -43,9 +43,14 @@ output "rds_master_secret_arn" {
   value       = aws_db_instance.postgres.master_user_secret[0].secret_arn
 }
 
-output "valkey_configuration_endpoint" {
-  description = "ElastiCache Valkey cluster configuration endpoint (TLS)."
-  value       = aws_elasticache_replication_group.valkey.configuration_endpoint_address
+output "valkey_primary_endpoint" {
+  description = "ElastiCache Valkey replication group primary endpoint (TLS, non-cluster)."
+  value       = aws_elasticache_replication_group.valkey.primary_endpoint_address
+}
+
+output "valkey_reader_endpoint" {
+  description = "ElastiCache Valkey replication group reader endpoint (TLS, non-cluster)."
+  value       = aws_elasticache_replication_group.valkey.reader_endpoint_address
 }
 
 output "sqs_queue_urls" {

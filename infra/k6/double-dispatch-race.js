@@ -5,7 +5,8 @@ import { Counter, Trend } from 'k6/metrics';
 /**
  * Phase 4 concurrency gate: 2 dispatchers racing to dispatch the same incident/unit.
  * Asserts zero double-dispatch (exactly 1 reserved winner; loser either gets 409 or
- * returns 200 with zero reserved units / no_unit_available) and < 1s p95 latency.
+ * returns 2xx with a non-empty coverage array where every entry has status no_unit_available)
+ * and < 1s p95 latency.
  *
  * Required env:
  *   INCIDENT_ID             Approved incident UUID ready for dispatch
@@ -116,14 +117,27 @@ export default function () {
       try {
         body = JSON.parse(res.body || 'null');
       } catch {
-        body = null;
+        dispatchUnexpected.add(1);
+        continue;
       }
-      const coverage = Array.isArray(body?.coverage) ? body.coverage : [];
-      const reservedCount = coverage.filter((c) => c && c.status === 'reserved').length;
+      if (!body || !Array.isArray(body.coverage) || body.coverage.length === 0) {
+        dispatchUnexpected.add(1);
+        continue;
+      }
+      const coverage = body.coverage;
+      const allValidStatuses = coverage.every(
+        (c) => c && (c.status === 'reserved' || c.status === 'no_unit_available')
+      );
+      if (!allValidStatuses) {
+        dispatchUnexpected.add(1);
+        continue;
+      }
+      const reservedCount = coverage.filter((c) => c.status === 'reserved').length;
+      const noUnitCount = coverage.filter((c) => c.status === 'no_unit_available').length;
       if (reservedCount === 1) {
         winners += 1;
         dispatchWinners.add(1);
-      } else if (reservedCount === 0) {
+      } else if (reservedCount === 0 && noUnitCount === coverage.length) {
         conflicts += 1;
         dispatchConflicts.add(1);
       } else {

@@ -11,6 +11,8 @@ import { Counter, Rate, Trend } from 'k6/metrics';
  *   RESPONDER_JWT_COOKIE Full Cookie header value, e.g. "orbit_admin_jwt=<token>"
  *
  * Optional env:
+ *   RESPONDER_COOKIES    Comma-separated Cookie header values indexed by VU (avoids seq collisions)
+ *   UNIT_IDS             Comma-separated X-Unit-Id values indexed by VU (avoids seq collisions)
  *   GPS_RATE             Requests per second (default: 10000)
  *   DURATION             Steady-state duration (default: 60s)
  *   PRE_ALLOCATED_VUS    Initial VU pool (default: 500)
@@ -21,6 +23,20 @@ import { Counter, Rate, Trend } from 'k6/metrics';
 const BASE_URL = (__ENV.BASE_URL || 'http://localhost:4000').replace(/\/+$/, '');
 const ALLOWED_ORIGIN = __ENV.ALLOWED_ORIGIN || 'http://localhost:5173';
 const RESPONDER_JWT_COOKIE = __ENV.RESPONDER_JWT_COOKIE || '';
+const RESPONDER_COOKIES = (__ENV.RESPONDER_COOKIES || '')
+  .split(',')
+  .map((value) => value.trim())
+  .filter((value) => value.length > 0);
+const UNIT_IDS = (__ENV.UNIT_IDS || '')
+  .split(',')
+  .map((value) => value.trim())
+  .filter((value) => value.length > 0);
+const COOKIE_POOL =
+  RESPONDER_COOKIES.length > 0
+    ? RESPONDER_COOKIES
+    : RESPONDER_JWT_COOKIE
+      ? [RESPONDER_JWT_COOKIE]
+      : [];
 const GPS_RATE = Number(__ENV.GPS_RATE || '10000');
 const DURATION = __ENV.DURATION || '60s';
 const PRE_ALLOCATED_VUS = Number(__ENV.PRE_ALLOCATED_VUS || '500');
@@ -47,13 +63,13 @@ export const options = {
     orbit_gps_latency_ms: ['p(95)<250', 'p(99)<500'],
     checks: ['rate>0.99'],
   },
-  discardResponseBodies: true,
 };
 
 export default function () {
   // Monotonic sequence per VU so location-service accepts every ping in order.
   const seq = exec.vu.iterationInInstance + 1;
   const vuId = exec.vu.idInTest;
+  const vuIndex = vuId - 1;
 
   const lat = 28.6139 + ((vuId % 100) - 50) * 0.001 + (seq % 20) * 0.0001;
   const lng = 77.209 + ((vuId % 100) - 50) * 0.001 + (seq % 20) * 0.0001;
@@ -72,8 +88,11 @@ export default function () {
     Origin: ALLOWED_ORIGIN,
     'X-Correlation-Id': `k6-gps-${vuId}-${seq}`,
   };
-  if (RESPONDER_JWT_COOKIE) {
-    headers.Cookie = RESPONDER_JWT_COOKIE;
+  if (COOKIE_POOL.length > 0) {
+    headers.Cookie = COOKIE_POOL[vuIndex % COOKIE_POOL.length];
+  }
+  if (UNIT_IDS.length > 0) {
+    headers['X-Unit-Id'] = UNIT_IDS[vuIndex % UNIT_IDS.length];
   }
 
   const res = http.post(`${BASE_URL}/v1/responders/me/location`, payload, {
@@ -83,7 +102,18 @@ export default function () {
 
   gpsLatencyMs.add(res.timings.duration);
   const ok = check(res, {
-    'gps ping accepted (2xx)': (r) => r.status >= 200 && r.status < 300,
+    'gps ping returned 2xx': (r) => r.status >= 200 && r.status < 300,
+    'gps ping accepted === true': (r) => {
+      if (r.status < 200 || r.status >= 300) {
+        return false;
+      }
+      try {
+        const body = JSON.parse(r.body || 'null');
+        return body !== null && body.accepted === true;
+      } catch {
+        return false;
+      }
+    },
   });
   if (ok) {
     gpsAccepted.add(1);
