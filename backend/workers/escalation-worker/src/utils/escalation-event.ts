@@ -14,6 +14,7 @@ export const ESCALATION_REASONS = [
   'pending_attempt_timeout',
   'calling_attempt_timeout',
   'unknown_attempt_timeout',
+  'attempt_failed',
 ] as const;
 
 export type EscalationReason = (typeof ESCALATION_REASONS)[number];

@@ -92,6 +92,12 @@ function classifyAttempt(
         nextAttemptStatus: 'no_response',
         escalationReason: 'pending_attempt_timeout',
       };
+    case 'failed':
+      return {
+        kind: 'escalate',
+        nextAttemptStatus: 'failed',
+        escalationReason: 'attempt_failed',
+      };
   }
 }
 
@@ -196,6 +202,9 @@ export class EscalationService {
         releaseAssignment: true,
       });
 
+      const atomicErrorMessage =
+        detailReason ?? (attempt.status === 'failed' ? undefined : disposition.escalationReason);
+
       let atomicResult;
       try {
         atomicResult = await this.repository.escalateAttemptAtomic({
@@ -205,7 +214,7 @@ export class EscalationService {
           releaseAssignment: true,
           escalationReason: disposition.escalationReason,
           now,
-          errorMessage: detailReason ?? disposition.escalationReason,
+          ...(atomicErrorMessage !== undefined ? { errorMessage: atomicErrorMessage } : {}),
           metadata: {
             incidentId: attempt.incidentId,
             previousStatus: attempt.status,

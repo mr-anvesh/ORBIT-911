@@ -190,11 +190,22 @@ export class InMemoryDispatchRepository implements DispatchRepository {
       return { status: 'version_conflict', currentVersion: incident.version };
     }
 
+    for (const existing of this.assignments.values()) {
+      if (
+        existing.releasedAt === null &&
+        existing.incidentId === input.incidentId &&
+        existing.serviceType === input.serviceType
+      ) {
+        return { status: 'service_already_assigned' };
+      }
+    }
+
     const responder = this.responders.get(input.responderId);
     if (
-      responder !== undefined &&
-      (responder.jurisdictionId !== input.jurisdictionId ||
-        responder.serviceType !== input.serviceType)
+      responder === undefined ||
+      responder.jurisdictionId !== input.jurisdictionId ||
+      responder.serviceType !== input.serviceType ||
+      responder.status !== 'on-duty'
     ) {
       return { status: 'unit_conflict' };
     }

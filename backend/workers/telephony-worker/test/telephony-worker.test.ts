@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { DeleteMessageCommand, ReceiveMessageCommand } from '@aws-sdk/client-sqs';
-import { DomainError } from '@orbit/contracts';
+import {
+  canTransitionDispatchAttempt,
+  DISPATCH_ATTEMPT_STATUSES,
+  DomainError,
+} from '@orbit/contracts';
+import type { PrismaClient } from '@orbit/db';
 import type { SqsConsumerClient } from '@orbit/messaging';
 import { createLogger } from '@orbit/observability';
 import { describe, expect, it, vi } from 'vitest';
@@ -11,6 +16,7 @@ import {
   escapeXml,
   InMemoryTelephonyRepository,
   loadTelephonyWorkerConfig,
+  PrismaTelephonyRepository,
   type DispatchAttemptRequestedEventV1,
   type DispatchAttemptRecord,
   type FetchFn,
@@ -249,6 +255,113 @@ describe('CallDispatcher', () => {
     expect(saved?.provider).toBe('vapi');
     expect(saved?.providerCallId).toBe('vapi-call-987');
     expect(saved?.status).toBe('ringing');
+  });
+
+  it('persists calling -> ringing transition and preserves providerCallId via PrismaTelephonyRepository', async () => {
+    expect(DISPATCH_ATTEMPT_STATUSES).toContain('ringing');
+    expect(canTransitionDispatchAttempt('calling', 'ringing')).toBe(true);
+
+    const { event, attempt } = createDispatchEvent();
+    const state = {
+      id: attempt.id,
+      assignmentId: attempt.assignmentId,
+      provider: attempt.provider,
+      providerCallId: null as string | null,
+      targetPhone: attempt.targetPhone,
+      idempotencyKey: attempt.idempotencyKey,
+      status: 'pending',
+      deadlineAt: attempt.deadlineAt,
+      errorMessage: null as string | null,
+      createdAt: attempt.updatedAt,
+      updatedAt: attempt.updatedAt,
+    };
+
+    const transitions: string[] = [];
+    const prismaStub = {
+      incident: {
+        findUnique: async () => null,
+      },
+      dispatchAttempt: {
+        findUnique: async (args: { where: { id?: string; idempotencyKey?: string } }) => {
+          if (args.where.id === state.id || args.where.idempotencyKey === state.idempotencyKey) {
+            return { ...state };
+          }
+          return null;
+        },
+        updateMany: async (args: {
+          where: { id: string; idempotencyKey: string; status: { notIn: string[] } };
+          data: { status: string; errorMessage: string | null };
+        }) => {
+          if (
+            args.where.id === state.id &&
+            args.where.idempotencyKey === state.idempotencyKey &&
+            !args.where.status.notIn.includes(state.status)
+          ) {
+            state.status = args.data.status;
+            state.errorMessage = args.data.errorMessage;
+            transitions.push(state.status);
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+        update: async (args: {
+          where: { id: string };
+          data: {
+            status: string;
+            provider?: string;
+            providerCallId?: string | null;
+            errorMessage?: string | null;
+          };
+        }) => {
+          state.status = args.data.status;
+          if (args.data.provider !== undefined) {
+            state.provider = args.data.provider;
+          }
+          if (args.data.providerCallId !== undefined) {
+            state.providerCallId = args.data.providerCallId;
+          }
+          if (args.data.errorMessage !== undefined) {
+            state.errorMessage = args.data.errorMessage;
+          }
+          transitions.push(state.status);
+          return { ...state };
+        },
+      },
+    } as unknown as PrismaClient;
+
+    const repository = new PrismaTelephonyRepository(prismaStub);
+    const fetchMock = vi.fn<FetchFn>(async () =>
+      jsonResponse({ id: 'vapi-ringing-call-42', status: 'ringing' }, 201)
+    );
+
+    const worker = createTelephonyWorker({
+      config: createBaseConfig(),
+      repository,
+      logger: createSilentLogger(),
+      fetchFn: fetchMock,
+    });
+
+    const result = await worker.dispatcher.dispatch(event);
+    expect(transitions).toEqual(['calling', 'ringing']);
+    expect(result).toEqual({
+      outcome: 'ringing',
+      attemptId: attempt.id,
+      provider: 'vapi',
+      providerCallId: 'vapi-ringing-call-42',
+      status: 'ringing',
+      demo: false,
+    });
+    expect(state.status).toBe('ringing');
+    expect(state.providerCallId).toBe('vapi-ringing-call-42');
+
+    // Follow-up status update without providerCallId must preserve the existing providerCallId
+    const updated = await repository.updateAttempt({
+      attemptId: attempt.id,
+      status: 'unknown',
+      errorMessage: 'webhook_delayed',
+    });
+    expect(updated.status).toBe('unknown');
+    expect(updated.providerCallId).toBe('vapi-ringing-call-42');
   });
 
   it('skips duplicate delivery without placing a second call for in-flight or completed statuses', async () => {

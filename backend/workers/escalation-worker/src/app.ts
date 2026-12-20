@@ -1,5 +1,11 @@
-import type { Logger } from '@orbit/observability';
+import type {
+  SqsConsumerClient,
+  SqsLongPollConsumer,
+  VisibilityBackoffConfig,
+} from '@orbit/messaging';
+import { createLogger, type Logger } from '@orbit/observability';
 import type { EscalationWorkerConfig } from './config/index.js';
+import { createEscalationConsumer } from './consumers/escalation-consumer.js';
 import type { EscalationPublisher } from './consumers/escalation-publisher.js';
 import type { AttemptReconciler } from './consumers/escalation-reconciler.js';
 import type { EscalationRepository } from './models/escalation-repository.js';
@@ -13,11 +19,18 @@ export interface EscalationWorkerOptions {
   readonly repository: EscalationRepository;
   readonly publisher?: EscalationPublisher;
   readonly reconciler?: AttemptReconciler;
+  readonly sqsClient?: SqsConsumerClient;
+  readonly escalationQueueUrl?: string;
+  readonly waitTimeSeconds?: number;
+  readonly maxNumberOfMessages?: number;
+  readonly visibilityTimeoutSeconds?: number;
+  readonly backoff?: VisibilityBackoffConfig;
   readonly logger?: Logger;
   readonly now?: () => Date;
 }
 
 export interface EscalationWorker {
+  readonly consumer: SqsLongPollConsumer | undefined;
   runOnce(now?: Date): Promise<EscalationScanResult>;
   start(): void;
   stop(): Promise<void>;
@@ -80,6 +93,25 @@ export function createEscalationWorker(options: EscalationWorkerOptions): Escala
     }
   };
 
+  const consumer =
+    options.sqsClient !== undefined && options.escalationQueueUrl !== undefined
+      ? createEscalationConsumer({
+          client: options.sqsClient,
+          queueUrl: options.escalationQueueUrl,
+          logger: options.logger ?? createLogger({ service: 'escalation-worker' }),
+          ...(options.waitTimeSeconds !== undefined
+            ? { waitTimeSeconds: options.waitTimeSeconds }
+            : {}),
+          ...(options.maxNumberOfMessages !== undefined
+            ? { maxNumberOfMessages: options.maxNumberOfMessages }
+            : {}),
+          ...(options.visibilityTimeoutSeconds !== undefined
+            ? { visibilityTimeoutSeconds: options.visibilityTimeoutSeconds }
+            : {}),
+          ...(options.backoff !== undefined ? { backoff: options.backoff } : {}),
+        })
+      : undefined;
+
   const start = (): void => {
     if (running) {
       return;
@@ -91,10 +123,14 @@ export function createEscalationWorker(options: EscalationWorkerOptions): Escala
         batchSize: options.config.batchSize,
         maxAssignmentAttempts: options.config.maxAssignmentAttempts,
         unknownReconcileGraceSeconds: options.config.unknownReconcileGraceSeconds,
+        consumingEscalationQueue: consumer !== undefined,
       },
       'Escalation worker started'
     );
     void executeTick();
+    if (consumer !== undefined) {
+      void consumer.start();
+    }
   };
 
   const stop = async (): Promise<void> => {
@@ -103,13 +139,15 @@ export function createEscalationWorker(options: EscalationWorkerOptions): Escala
       globalThis.clearTimeout(timer);
       timer = undefined;
     }
-    if (inFlight !== undefined) {
-      await inFlight;
-    }
+    await Promise.all([
+      ...(inFlight !== undefined ? [inFlight] : []),
+      ...(consumer !== undefined ? [consumer.stop()] : []),
+    ]);
     options.logger?.info('Escalation worker stopped');
   };
 
   return {
+    consumer,
     runOnce,
     start,
     stop,
@@ -120,6 +158,10 @@ export function createEscalationWorker(options: EscalationWorkerOptions): Escala
 }
 
 export { loadEscalationWorkerConfig, type EscalationWorkerConfig } from './config/index.js';
+export {
+  createEscalationConsumer,
+  type CreateEscalationConsumerOptions,
+} from './consumers/escalation-consumer.js';
 export {
   SqsEscalationPublisher,
   type BatchEventPublisher,
@@ -133,6 +175,7 @@ export type {
   ReconcileResult,
 } from './consumers/escalation-reconciler.js';
 export {
+  ASSIGNMENT_RESPONDER_SELECT,
   ATTEMPT_STATUS_SELECT,
   ESCALATION_ACTOR_ID,
   ESCALATION_ACTOR_ROLE,
@@ -142,9 +185,11 @@ export {
   InMemoryEscalationRepository,
   PrismaEscalationRepository,
   SCANNABLE_ATTEMPT_STATUSES,
+  TIMED_OUT_ATTEMPT_STATUSES,
   type EscalateAttemptAtomicInput,
   type EscalateAttemptAtomicResult,
   type EscalateAttemptSkipReason,
+  type EscalationPrismaAssignmentResponderRow,
   type EscalationPrismaAttemptRow,
   type EscalationPrismaAttemptStatusRow,
   type EscalationPrismaClient,
@@ -154,6 +199,7 @@ export {
   type InMemoryAssignmentRecord,
   type InMemoryAttemptRecord,
   type InMemoryAuditLogRecord,
+  type InMemoryResponderRecord,
   type ScannableAttemptStatus,
 } from './models/escalation-repository.js';
 export {

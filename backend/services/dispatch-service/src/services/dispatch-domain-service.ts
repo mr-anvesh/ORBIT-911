@@ -271,6 +271,17 @@ export class DispatchDomainService {
           continue;
         }
 
+        if (reservation.status === 'service_already_assigned') {
+          throw new DomainError({
+            code: 'CONFLICT',
+            message: `An active '${serviceType}' assignment already exists for incident '${input.incidentId}'`,
+            details: {
+              incidentId: input.incidentId,
+              serviceType,
+            },
+          });
+        }
+
         if (reservation.status === 'idempotency_conflict') {
           throw new DomainError({
             code: 'IDEMPOTENCY_CONFLICT',

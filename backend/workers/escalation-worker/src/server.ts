@@ -1,5 +1,6 @@
+import { SQS_QUEUE_NAMES } from '@orbit/contracts';
 import { createPrismaClient, isReplicatedPrismaClient } from '@orbit/db';
-import { createSqsClient } from '@orbit/messaging';
+import { buildQueueUrlMap, createSqsClient } from '@orbit/messaging';
 import { createLogger, createServiceMetrics } from '@orbit/observability';
 import { createEscalationWorker } from './app.js';
 import { loadEscalationWorkerConfig } from './config/index.js';
@@ -30,12 +31,15 @@ async function main(): Promise<void> {
   });
 
   const repository = new PrismaEscalationRepository(prisma);
+  const queueUrls = buildQueueUrlMap(config.sqsBaseQueueUrl);
   const publisher = SqsEscalationPublisher.fromBaseQueueUrl(sqsClient, config.sqsBaseQueueUrl);
 
   const worker = createEscalationWorker({
     config,
     repository,
     publisher,
+    sqsClient,
+    escalationQueueUrl: queueUrls[SQS_QUEUE_NAMES.EMERGENCY_ESCALATION],
     logger,
   });
 

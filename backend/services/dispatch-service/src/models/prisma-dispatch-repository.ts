@@ -43,8 +43,9 @@ import {
 
 /**
  * PostgreSQL-backed `DispatchRepository` using `@orbit/db` transactional outbox helpers,
- * row-level `FOR UPDATE` locking, and `P2002` handling for the partial unique index
- * `idx_active_assignment` on `dispatch_assignments(responder_id) WHERE released_at IS NULL`.
+ * row-level `FOR UPDATE` locking, and `P2002` handling for the partial unique indexes
+ * `idx_active_assignment` on `dispatch_assignments(responder_id) WHERE released_at IS NULL`
+ * and `idx_active_incident_service` on `dispatch_assignments(incident_id, service_type) WHERE released_at IS NULL`.
  */
 export class PrismaDispatchRepository implements DispatchRepository {
   private readonly primary: DispatchPrismaClient;
@@ -149,6 +150,18 @@ export class PrismaDispatchRepository implements DispatchRepository {
             return { status: 'version_conflict', currentVersion: incidentRow.version };
           }
 
+          const existingActiveServiceAssignment = await tx.dispatchAssignment.findFirst({
+            where: {
+              incidentId: input.incidentId,
+              serviceType: input.serviceType,
+              releasedAt: null,
+            },
+          });
+
+          if (existingActiveServiceAssignment !== null) {
+            return { status: 'service_already_assigned' };
+          }
+
           const responderRows = await tx.$queryRaw<LockedResponderRow[]>(Prisma.sql`
             SELECT
               id,
@@ -166,7 +179,8 @@ export class PrismaDispatchRepository implements DispatchRepository {
           if (
             responderRow === undefined ||
             responderRow.jurisdiction_id !== input.jurisdictionId ||
-            responderRow.service_type !== input.serviceType
+            responderRow.service_type !== input.serviceType ||
+            responderRow.status !== 'on-duty'
           ) {
             return { status: 'unit_conflict' };
           }
@@ -264,6 +278,16 @@ export class PrismaDispatchRepository implements DispatchRepository {
             };
           }
           return { status: 'idempotency_conflict' };
+        }
+
+        if (
+          uniqueViolationTargetMatches(error, 'idx_active_incident_service') ||
+          (uniqueViolationTargetMatches(error, 'incident_id') &&
+            uniqueViolationTargetMatches(error, 'service_type')) ||
+          (uniqueViolationTargetMatches(error, 'incidentId') &&
+            uniqueViolationTargetMatches(error, 'serviceType'))
+        ) {
+          return { status: 'service_already_assigned' };
         }
 
         if (

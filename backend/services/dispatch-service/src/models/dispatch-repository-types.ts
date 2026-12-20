@@ -133,6 +133,7 @@ export type ReserveUnitAndCreateAttemptResult =
     }
   | { readonly status: 'idempotency_conflict' }
   | { readonly status: 'unit_conflict' }
+  | { readonly status: 'service_already_assigned' }
   | { readonly status: 'incident_not_found' }
   | { readonly status: 'forbidden' }
   | { readonly status: 'invalid_incident_status'; readonly currentStatus: IncidentStatus }
@@ -220,6 +221,9 @@ export interface DispatchPrismaTx extends OutboxTransactionClient {
       data: Prisma.DispatchAssignmentUncheckedCreateInput;
       include: { responder: true; incident: true };
     }): Promise<PrismaAssignmentWithRelations>;
+    findFirst(
+      args: Prisma.DispatchAssignmentFindFirstArgs
+    ): Promise<PrismaDispatchAssignment | null>;
     findUnique(args: {
       where: Prisma.DispatchAssignmentWhereUniqueInput;
       include: { responder: true; incident: true };
