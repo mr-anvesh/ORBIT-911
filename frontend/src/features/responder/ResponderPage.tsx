@@ -60,6 +60,11 @@ export function ResponderPage() {
       },
       onEvent: (event) => {
         if (event.type === 'assignment.delta') {
+          if (event.status === 'cancelled' || event.status === 'completed') {
+            setAssignment(null);
+            setDutyStatus('on-duty');
+            return;
+          }
           setAssignment({
             assignmentId: event.assignmentId,
             incidentId: event.incidentId,
@@ -149,6 +154,9 @@ export function ResponderPage() {
         phoneNumber: nextStatus === 'on-duty' ? phoneNumber.trim() : undefined,
         location: currentLocation ?? undefined,
       });
+      if (result.status === 'on-duty') {
+        await apiClient.refreshAdminSession();
+      }
       setDutyStatus(result.status);
       if (result.status === 'off-duty') {
         setAssignment(null);

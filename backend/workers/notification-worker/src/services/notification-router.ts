@@ -692,38 +692,46 @@ export class NotificationRouter {
 
     const plan = mapNotificationEvent(event, this.nextSeq());
     const publishedChannels: string[] = [];
+    const dedupKey = event.eventId;
+    const realtimeKey = `${dedupKey}:realtime`;
+    const deliveries: DeliveryOutcome[] = [];
+    let degraded = false;
 
     try {
-      for (const target of plan.realtimeTargets) {
-        await publishRealtimeEvent(this.publisher, target.channel, target.event);
-        publishedChannels.push(target.channel);
+      const realtimeAcquired = await this.dedupStore.tryAcquire(realtimeKey);
+      if (realtimeAcquired) {
+        try {
+          for (const target of plan.realtimeTargets) {
+            await publishRealtimeEvent(this.publisher, target.channel, target.event);
+            publishedChannels.push(target.channel);
+          }
+        } catch (error) {
+          await this.dedupStore.release?.(realtimeKey);
+          throw error;
+        }
+      }
+
+      for (const message of plan.notifications) {
+        const channelKey = `${dedupKey}:channel:${message.channel}`;
+        const channelAcquired = await this.dedupStore.tryAcquire(channelKey);
+        if (!channelAcquired) {
+          this.logger?.info(
+            { eventId: event.eventId, eventType: event.eventType, channel: message.channel },
+            'Skipped already-delivered notification channel'
+          );
+          continue;
+        }
+
+        const outcome = await this.dispatchWithBreaker(message);
+        if (outcome.status === 'degraded' || outcome.status === 'failed') {
+          await this.dedupStore.release?.(channelKey);
+          degraded = true;
+        }
+        deliveries.push(outcome);
       }
     } catch (error) {
       await this.dedupStore.release?.(event.eventId);
       throw error;
-    }
-
-    const dedupKey = event.eventId;
-    const deliveries: DeliveryOutcome[] = [];
-    let degraded = false;
-
-    for (const message of plan.notifications) {
-      const channelKey = `${dedupKey}:channel:${message.channel}`;
-      const channelAcquired = await this.dedupStore.tryAcquire(channelKey);
-      if (!channelAcquired) {
-        this.logger?.info(
-          { eventId: event.eventId, eventType: event.eventType, channel: message.channel },
-          'Skipped already-delivered notification channel'
-        );
-        continue;
-      }
-
-      const outcome = await this.dispatchWithBreaker(message);
-      if (outcome.status === 'degraded' || outcome.status === 'failed') {
-        await this.dedupStore.release?.(channelKey);
-        degraded = true;
-      }
-      deliveries.push(outcome);
     }
 
     if (degraded && this.nodeEnv === 'production' && !this.dryRun) {

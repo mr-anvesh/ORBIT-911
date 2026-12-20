@@ -68,14 +68,21 @@ export const options = {
 };
 
 export function setup() {
-  if (
-    RESPONDER_COOKIES.length > 0 &&
-    UNIT_IDS.length > 0 &&
-    RESPONDER_COOKIES.length !== UNIT_IDS.length
-  ) {
+  if (COOKIE_POOL.length === 0) {
+    fail('RESPONDER_COOKIES (or RESPONDER_JWT_COOKIE) must contain at least one session cookie');
+  }
+  if (UNIT_IDS.length > 0 && COOKIE_POOL.length !== UNIT_IDS.length) {
     fail(
-      `RESPONDER_COOKIES (${RESPONDER_COOKIES.length}) and UNIT_IDS (${UNIT_IDS.length}) must have the same length`
+      `RESPONDER_COOKIES (${COOKIE_POOL.length}) and UNIT_IDS (${UNIT_IDS.length}) must have the same length`
     );
+  }
+  if (new Set(COOKIE_POOL).size !== COOKIE_POOL.length && __ENV.ALLOW_SHARED_IDENTITY !== 'true') {
+    fail(
+      'Duplicate entries detected in RESPONDER_COOKIES; set ALLOW_SHARED_IDENTITY=true to override'
+    );
+  }
+  if (new Set(UNIT_IDS).size !== UNIT_IDS.length && __ENV.ALLOW_SHARED_IDENTITY !== 'true') {
+    fail('Duplicate entries detected in UNIT_IDS; set ALLOW_SHARED_IDENTITY=true to override');
   }
   const identityPool = UNIT_IDS.length > 0 ? UNIT_IDS : COOKIE_POOL;
   if (identityPool.length < MAX_VUS && __ENV.ALLOW_SHARED_IDENTITY !== 'true') {

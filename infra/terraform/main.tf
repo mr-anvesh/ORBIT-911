@@ -419,6 +419,12 @@ data "aws_iam_policy_document" "ecs_task_runtime" {
     actions   = ["ses:SendEmail", "ses:SendRawEmail"]
     resources = ["*"]
   }
+
+  statement {
+    sid       = "OrbitSnsPublishAccess"
+    actions   = ["sns:Publish"]
+    resources = ["*"]
+  }
 }
 
 resource "aws_iam_role_policy" "ecs_task_runtime" {

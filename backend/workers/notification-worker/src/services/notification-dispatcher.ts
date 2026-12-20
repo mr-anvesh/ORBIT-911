@@ -377,9 +377,9 @@ export class HttpNotificationDispatcher implements NotificationDispatcher {
         },
       },
       EmailTags: [
-        { Name: 'eventId', Value: message.eventId },
-        { Name: 'eventType', Value: message.eventType },
-        { Name: 'severity', Value: message.severity },
+        { Name: 'eventId', Value: message.eventId.replace(/[^A-Za-z0-9_-]/g, '_') },
+        { Name: 'eventType', Value: message.eventType.replace(/[^A-Za-z0-9_-]/g, '_') },
+        { Name: 'severity', Value: message.severity.replace(/[^A-Za-z0-9_-]/g, '_') },
       ],
     });
     const headers = this.buildSignedHeaders({

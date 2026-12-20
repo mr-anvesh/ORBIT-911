@@ -755,16 +755,18 @@ describe('NotificationRouter', () => {
       code: 'PROVIDER_UNAVAILABLE',
     });
     expect(published).toHaveLength(2);
-    // Main event dedup lock must be released so SQS retry runs, while succeeded ses channel stays recorded.
-    expect(dedupStore.size()).toBe(1);
+    // Main event dedup lock must be released so SQS retry runs, while :realtime and succeeded :channel:ses stay recorded.
+    expect(dedupStore.size()).toBe(2);
+    expect(await dedupStore.tryAcquire(`${event.eventId}:realtime`)).toBe(false);
     expect(await dedupStore.tryAcquire(`${event.eventId}:channel:ses`)).toBe(false);
     expect(router.getBreakerState('sns')).toBe('open');
 
-    // Retry while breaker is open must still throw in production instead of draining.
+    // Retry while breaker is open must still throw in production instead of draining, and MUST NOT republish realtime deltas.
     await expect(router.route(event)).rejects.toMatchObject({
       code: 'PROVIDER_UNAVAILABLE',
     });
-    expect(dedupStore.size()).toBe(1);
+    expect(published).toHaveLength(2);
+    expect(dedupStore.size()).toBe(2);
   });
 
   it('skips already-succeeded sns channel when retrying after ses failure', async () => {
@@ -843,6 +845,45 @@ describe('NotificationRouter', () => {
     const result = await router.route(event);
     expect(result.status).toBe('processed');
     expect(result.degraded).toBe(true);
+    expect(published).toHaveLength(2);
+  });
+
+  it('releases event dedup key when channel-key acquisition throws so redelivery succeeds', async () => {
+    const { client: publisher, published } = createFakePublisher();
+    const { dispatcher, sent } = createFakeDispatcher();
+    const baseStore = new InMemoryNotificationDedupStore();
+    let failedOnce = false;
+    const flakyStore = {
+      async tryAcquire(key: string): Promise<boolean> {
+        if (!failedOnce && key.endsWith(':channel:sns')) {
+          failedOnce = true;
+          throw new Error('Redis timeout');
+        }
+        return baseStore.tryAcquire(key);
+      },
+      async release(key: string): Promise<void> {
+        await baseStore.release(key);
+      },
+    };
+
+    const router = new NotificationRouter({
+      publisher,
+      dispatcher,
+      dedupStore: flakyStore,
+      nodeEnv: 'production',
+      dryRun: false,
+    });
+
+    const [event] = makeAllFiveEvents();
+    expect(event).toBeDefined();
+    if (event === undefined) {
+      return;
+    }
+
+    await expect(router.route(event)).rejects.toThrow('Redis timeout');
+    const retry = await router.route(event);
+    expect(retry.status).toBe('processed');
+    expect(sent.map((m) => m.channel)).toEqual(['sns', 'ses']);
     expect(published).toHaveLength(2);
   });
 });

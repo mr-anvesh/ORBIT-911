@@ -410,7 +410,10 @@ services:
       NODE_ENV: ${NODE_ENV:-development}
       REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       SNS_TOPIC_ARN: ${SNS_TOPIC_ARN:-}
+      SNS_ENDPOINT: ${SNS_ENDPOINT:-}
       SES_FROM_EMAIL: ${SES_FROM_EMAIL:-}
+      SES_TO_EMAIL: ${SES_TO_EMAIL:-}
+      SES_ENDPOINT: ${SES_ENDPOINT:-}
       NOTIFICATIONS_DRY_RUN: ${NOTIFICATIONS_DRY_RUN:-false}
     depends_on:
       redis:
