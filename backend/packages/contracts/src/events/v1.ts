@@ -184,6 +184,25 @@ export const EVENT_TO_QUEUE_MAP = {
   'responder.location_updated': SQS_QUEUE_NAMES.LOCATION_GEOCODING,
 } as const satisfies Record<DomainEventTypeV1, SqsQueueName>;
 
+export const EVENT_TO_QUEUES_MAP = {
+  'incident.created': [SQS_QUEUE_NAMES.INCIDENT_CREATED],
+  'incident.enriched': [SQS_QUEUE_NAMES.NOTIFICATION_SEND],
+  'incident.approved': [SQS_QUEUE_NAMES.NOTIFICATION_SEND],
+  'incident.rejected': [SQS_QUEUE_NAMES.NOTIFICATION_SEND],
+  'incident.resolved': [SQS_QUEUE_NAMES.NOTIFICATION_SEND],
+  'dispatch.attempt_requested': [
+    SQS_QUEUE_NAMES.EMERGENCY_DISPATCH,
+    SQS_QUEUE_NAMES.NOTIFICATION_SEND,
+  ],
+  'dispatch.acknowledged': [SQS_QUEUE_NAMES.NOTIFICATION_SEND],
+  'dispatch.escalation_requested': [SQS_QUEUE_NAMES.EMERGENCY_ESCALATION],
+  'responder.location_updated': [SQS_QUEUE_NAMES.LOCATION_GEOCODING],
+} as const satisfies Record<DomainEventTypeV1, readonly SqsQueueName[]>;
+
 export function getTargetQueueForEvent(event: DomainEventV1): SqsQueueName {
   return EVENT_TO_QUEUE_MAP[event.eventType];
+}
+
+export function getTargetQueuesForEvent(event: DomainEventV1): readonly SqsQueueName[] {
+  return EVENT_TO_QUEUES_MAP[event.eventType];
 }

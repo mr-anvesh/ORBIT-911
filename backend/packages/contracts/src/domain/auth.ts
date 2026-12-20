@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { IncidentIdSchema, JurisdictionIdSchema, UserIdSchema } from '../primitives.js';
+import {
+  IncidentIdSchema,
+  JurisdictionIdSchema,
+  UnitIdSchema,
+  UserIdSchema,
+} from '../primitives.js';
 
 export const DEFAULT_JWT_ISSUER = 'orbit-auth' as const;
 export const DEFAULT_JWT_AUDIENCE = 'orbit-api' as const;
@@ -13,6 +18,7 @@ export const AdminJwtClaimsSchema = z.object({
   email: z.email(),
   role: UserRoleSchema,
   jurisdictionId: JurisdictionIdSchema,
+  unitId: UnitIdSchema.optional(),
   jti: z.string().min(1),
   iat: z.number().int().nonnegative(),
   exp: z.number().int().positive(),
