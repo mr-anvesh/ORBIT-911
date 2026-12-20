@@ -3,8 +3,10 @@ import {
   DomainError,
   UserRoleSchema,
   parseJurisdictionId,
+  parseUnitId,
   parseUserId,
   type JurisdictionId,
+  type UnitId,
   type UserId,
   type UserRole,
 } from '@orbit/contracts';
@@ -12,6 +14,7 @@ import {
   type AdminUser as PrismaAdminUser,
   type Prisma,
   type RefreshSession as PrismaRefreshSession,
+  type Responder as PrismaResponder,
 } from '@orbit/db';
 
 export interface AuthPrismaTx {
@@ -28,6 +31,11 @@ export interface AuthPrismaClient {
   readonly adminUser: {
     findFirst(args: Prisma.AdminUserFindFirstArgs): Promise<PrismaAdminUser | null>;
     findUnique(args: Prisma.AdminUserFindUniqueArgs): Promise<PrismaAdminUser | null>;
+  };
+  readonly responder?: {
+    findUnique(
+      args: Prisma.ResponderFindUniqueArgs
+    ): Promise<Pick<PrismaResponder, 'unitId'> | null>;
   };
   readonly refreshSession: {
     create(args: Prisma.RefreshSessionCreateArgs): Promise<PrismaRefreshSession>;
@@ -87,6 +95,7 @@ export interface RevokeRefreshSessionInput {
 export interface AuthRepository {
   findAdminByEmail(email: string): Promise<AdminUserRecord | null>;
   findAdminById(id: UserId): Promise<AdminUserRecord | null>;
+  findResponderUnitId?(userId: UserId): Promise<UnitId | undefined>;
   createRefreshSession(input: CreateRefreshSessionInput): Promise<RefreshSessionRecord>;
   rotateRefreshSession(input: RotateRefreshSessionInput): Promise<RotateRefreshSessionResult>;
   revokeRefreshSession(input: RevokeRefreshSessionInput): Promise<number>;
@@ -152,6 +161,14 @@ export class PrismaAuthRepository implements AuthRepository {
       where: { id },
     });
     return row !== null ? mapAdminUserRow(row) : null;
+  }
+
+  public async findResponderUnitId(userId: UserId): Promise<UnitId | undefined> {
+    const row = await this.primary.responder?.findUnique({
+      where: { id: userId },
+      select: { unitId: true },
+    });
+    return row !== null && row !== undefined ? parseUnitId(row.unitId) : undefined;
   }
 
   public async createRefreshSession(
@@ -271,6 +288,7 @@ interface MutableRefreshSession {
 export class InMemoryAuthRepository implements AuthRepository {
   private readonly usersById = new Map<UserId, AdminUserRecord>();
   private readonly usersByEmail = new Map<string, AdminUserRecord>();
+  private readonly responderUnitIds = new Map<UserId, UnitId>();
   private readonly sessionsByHash = new Map<string, MutableRefreshSession>();
 
   public constructor(initialUsers: readonly AdminUserRecord[] = []) {
@@ -288,12 +306,20 @@ export class InMemoryAuthRepository implements AuthRepository {
     this.usersByEmail.set(normalized.email, normalized);
   }
 
+  public seedResponderUnitId(userId: UserId, unitId: UnitId): void {
+    this.responderUnitIds.set(userId, unitId);
+  }
+
   public async findAdminByEmail(email: string): Promise<AdminUserRecord | null> {
     return this.usersByEmail.get(email.trim().toLowerCase()) ?? null;
   }
 
   public async findAdminById(id: UserId): Promise<AdminUserRecord | null> {
     return this.usersById.get(id) ?? null;
+  }
+
+  public async findResponderUnitId(userId: UserId): Promise<UnitId | undefined> {
+    return this.responderUnitIds.get(userId);
   }
 
   public async createRefreshSession(

@@ -17,6 +17,7 @@ import {
   parseIncidentId,
   parseJurisdictionId,
   parseResponderId,
+  parseUnitId,
   parseUserId,
 } from '@orbit/contracts';
 import { createLogger } from '@orbit/observability';
@@ -181,6 +182,7 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
 
   const responderDuty = new Map<string, { status: string; serviceType: string }>();
   const responderSeq = new Map<string, number>();
+  const ingestLocationCalls: Array<{ unitId: string; seq: number }> = [];
   const nearbyCalls: Array<{
     request: locationV1.NearbyPlacesRequest;
     userId: string;
@@ -208,6 +210,15 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
       jurisdictionId: JURISDICTION_ID,
       isActive: true,
     });
+    authRepo.seedAdmin({
+      id: parseUserId(RESPONDER_ID),
+      email: 'responder-e2e@orbit.dev',
+      passwordHash,
+      role: 'responder',
+      jurisdictionId: JURISDICTION_ID,
+      isActive: true,
+    });
+    authRepo.seedResponderUnitId(parseUserId(RESPONDER_ID), parseUnitId('FIRE-CLAIM-01'));
     authApp = await createAuthGrpcApp({
       config: loadAuthServiceConfig({ NODE_ENV: 'test', BCRYPT_ROUNDS: '12' }),
       repository: authRepo,
@@ -396,6 +407,7 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
         try {
           requireGrpcClaims(call.metadata);
           const { unitId, seq } = call.request;
+          ingestLocationCalls.push({ unitId, seq });
           const latest = responderSeq.get(unitId) ?? 0;
           if (seq <= latest) {
             callback(null, {
@@ -853,6 +865,7 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
     expect(retryRes.status).toBe(202);
     expect(retryRes.body.deduplicated).toBe(true);
     expect(retryRes.body.incidentId).toBe(firstRes.body.incidentId);
+    expect(retryRes.body).not.toHaveProperty('trackingToken');
   });
 
   it('returns active responder assignment snapshot or null and rejects unauthenticated requests', async () => {
@@ -1141,6 +1154,59 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
       responderId: USER_ID,
       unitId: 'FIRE-ACTIVE-02',
       status: 'en_route',
+    });
+
+    const responderLoginRes = await request(gatewayApp)
+      .post('/v1/auth/admin/login')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send({ email: 'responder-e2e@orbit.dev', password: ADMIN_PASSWORD });
+    expect(responderLoginRes.status).toBe(200);
+    const responderCookie = extractCookiePair(getSetCookies(responderLoginRes), 'orbit_admin_jwt');
+
+    const claimAckRes = await request(gatewayApp)
+      .post(`/v1/dispatch/assignments/${ASSIGNMENT_ACTIVE_ID}/ack`)
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', responderCookie)
+      .send({ status: 'acknowledged' });
+    expect(claimAckRes.status).toBe(200);
+    expect(ackAssignmentCalls.at(-1)).toEqual({
+      assignmentId: ASSIGNMENT_ACTIVE_ID,
+      responderId: RESPONDER_ID,
+      unitId: 'FIRE-CLAIM-01',
+      status: 'acknowledged',
+    });
+
+    const claimLocationRes = await request(gatewayApp)
+      .post('/v1/responders/me/location')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', responderCookie)
+      .send({
+        lat: 37.7749,
+        lng: -122.4194,
+        observedAt: '2026-12-20T00:05:00.000Z',
+        seq: 1,
+      });
+    expect(claimLocationRes.status).toBe(202);
+    expect(ingestLocationCalls.at(-1)).toEqual({
+      unitId: 'FIRE-CLAIM-01',
+      seq: 1,
+    });
+
+    const headerOverrideLocationRes = await request(gatewayApp)
+      .post('/v1/responders/me/location')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', responderCookie)
+      .set('x-unit-id', 'FIRE-OVERRIDE-09')
+      .send({
+        lat: 37.7749,
+        lng: -122.4194,
+        observedAt: '2026-12-20T00:05:01.000Z',
+        seq: 2,
+      });
+    expect(headerOverrideLocationRes.status).toBe(202);
+    expect(ingestLocationCalls.at(-1)).toEqual({
+      unitId: 'FIRE-OVERRIDE-09',
+      seq: 2,
     });
   });
 

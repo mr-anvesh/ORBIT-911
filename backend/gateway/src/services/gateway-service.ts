@@ -59,7 +59,7 @@ export interface SubmitManualIntakeInput {
 export interface ManualIntakeResult {
   readonly incidentId: string;
   readonly status: string;
-  readonly trackingToken: string;
+  readonly trackingToken?: string;
   readonly deduplicated: boolean;
 }
 
@@ -703,7 +703,7 @@ export class GatewayService {
     return {
       incidentId: response.incidentId,
       status: response.status,
-      trackingToken: response.trackingToken,
+      ...(response.trackingToken ? { trackingToken: response.trackingToken } : {}),
       deduplicated: response.deduplicated,
     };
   }

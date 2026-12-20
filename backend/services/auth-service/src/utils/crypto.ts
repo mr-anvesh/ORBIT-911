@@ -7,6 +7,7 @@ import {
   isDomainError,
   type IncidentId,
   type JurisdictionId,
+  type UnitId,
   type UserId,
   type UserRole,
 } from '@orbit/contracts';
@@ -55,6 +56,7 @@ export interface SignAdminAccessJwtInput {
     readonly email: string;
     readonly role: UserRole;
     readonly jurisdictionId: JurisdictionId;
+    readonly unitId?: UnitId;
   };
   readonly ttlSeconds: number;
   readonly nowSec: number;
@@ -219,6 +221,7 @@ export async function signAdminAccessJwt(input: SignAdminAccessJwtInput): Promis
     email: input.user.email,
     role: input.user.role,
     jurisdictionId: input.user.jurisdictionId,
+    ...(input.user.unitId !== undefined ? { unitId: input.user.unitId } : {}),
     jti,
   })
     .setProtectedHeader({ alg: 'RS256', kid: input.keyPair.kid })

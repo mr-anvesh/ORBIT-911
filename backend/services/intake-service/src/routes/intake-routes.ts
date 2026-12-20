@@ -1,3 +1,4 @@
+import { verifyInternalServiceToken } from '@orbit/auth-middleware';
 import type { Logger, ServiceMetrics } from '@orbit/observability';
 import { healthV1, intakeV1, type Server } from '@orbit/proto';
 import type { IntakeController } from '../controllers/intake-controller.js';
@@ -38,11 +39,17 @@ export function registerIntakeRoutes(options: RegisterIntakeRoutesOptions): void
   const intakeHandlers: intakeV1.IntakeServiceServer = {
     createCallSession: wrapUnaryHandler(
       { serviceName: INTAKE_SERVICE_NAME, methodName: 'CreateCallSession', logger, metrics },
-      (call) => controller.createCallSession(call.request)
+      async (call) => {
+        verifyInternalServiceToken(call.metadata);
+        return controller.createCallSession(call.request);
+      }
     ),
     ingestWebhook: wrapUnaryHandler(
       { serviceName: INTAKE_SERVICE_NAME, methodName: 'IngestWebhook', logger, metrics },
-      (call) => controller.ingestWebhook(call.request)
+      async (call) => {
+        verifyInternalServiceToken(call.metadata);
+        return controller.ingestWebhook(call.request);
+      }
     ),
   };
 

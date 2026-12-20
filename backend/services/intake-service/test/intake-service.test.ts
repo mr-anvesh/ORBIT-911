@@ -1,6 +1,7 @@
 import { Writable } from 'node:stream';
 import { jwtVerify } from 'jose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { INTERNAL_SERVICE_TOKEN_HEADER } from '@orbit/auth-middleware';
 import {
   IncidentCreatedEventV1Schema,
   TrackingTokenClaimsSchema,
@@ -627,5 +628,70 @@ describe('@orbit/intake-service gRPC microservice', () => {
     expect(outboxRows).toHaveLength(1);
 
     await serviceApp.shutdown();
+  });
+
+  it('rejects createCallSession and ingestWebhook RPCs when INTERNAL_SERVICE_SECRET is set and token is missing or invalid', async () => {
+    const previousSecret = process.env['INTERNAL_SERVICE_SECRET'];
+    const secret = 'intake-internal-service-secret-test';
+    process.env['INTERNAL_SERVICE_SECRET'] = secret;
+    try {
+      const invalidMetadata = new Metadata();
+      invalidMetadata.set(INTERNAL_SERVICE_TOKEN_HEADER, 'wrong-secret');
+
+      const validMetadata = new Metadata();
+      validMetadata.set(INTERNAL_SERVICE_TOKEN_HEADER, secret);
+
+      const sessionReq = {
+        jurisdictionId: DEFAULT_JURISDICTION_ID,
+        callerPhone: '+15551234567',
+        clientIp: '127.0.0.1',
+      };
+      const webhookReq = {
+        provider: 'manual',
+        providerEventId: 'evt-internal-auth-001',
+        providerCallId: 'call-internal-auth-001',
+        correlationId: 'corr-internal-auth-001',
+        eventType: 'manual.intake',
+        jurisdictionId: DEFAULT_JURISDICTION_ID,
+        callerPhone: '+15551234567',
+        transcript: 'Internal auth test incident.',
+        rawPayloadJson: JSON.stringify({ test: true }),
+        receivedAt: '2026-12-20T00:00:00.000Z',
+      };
+
+      await expect(
+        unaryCall(intakeClient.createCallSession.bind(intakeClient), sessionReq)
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+      await expect(
+        unaryCall(intakeClient.createCallSession.bind(intakeClient), sessionReq, invalidMetadata)
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      await expect(
+        unaryCall(intakeClient.ingestWebhook.bind(intakeClient), webhookReq)
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+      await expect(
+        unaryCall(intakeClient.ingestWebhook.bind(intakeClient), webhookReq, invalidMetadata)
+      ).rejects.toMatchObject({ code: GrpcStatus.UNAUTHENTICATED });
+
+      const sessionOk = await unaryCall(
+        intakeClient.createCallSession.bind(intakeClient),
+        sessionReq,
+        validMetadata
+      );
+      expect(sessionOk.correlationId).toBeTruthy();
+
+      const webhookOk = await unaryCall(
+        intakeClient.ingestWebhook.bind(intakeClient),
+        webhookReq,
+        validMetadata
+      );
+      expect(webhookOk.incidentId).toBeTruthy();
+    } finally {
+      if (previousSecret === undefined) {
+        delete process.env['INTERNAL_SERVICE_SECRET'];
+      } else {
+        process.env['INTERNAL_SERVICE_SECRET'] = previousSecret;
+      }
+    }
   });
 });

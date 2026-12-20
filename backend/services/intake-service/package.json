@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.13.4",
+    "@orbit/auth-middleware": "workspace:*",
     "@orbit/contracts": "workspace:*",
     "@orbit/db": "workspace:*",
     "@orbit/observability": "workspace:*",

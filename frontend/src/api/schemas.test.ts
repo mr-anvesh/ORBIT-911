@@ -3,6 +3,7 @@ import { OrbitApiClient } from './client';
 import {
   IncidentDetailSchema,
   ListIncidentsResponseSchema,
+  ManualIntakeResponseSchema,
   TriggerDispatchResponseSchema,
 } from './schemas';
 
@@ -248,13 +249,16 @@ describe('API response schema normalization', () => {
     );
 
     const client = new OrbitApiClient({ baseUrl: 'http://localhost:4000', fetchFn });
-    const result = await client.acknowledgeAssignment('asgn/123');
+    const result = await client.acknowledgeAssignment('asgn/123', { unitId: 'UNIT-1' });
 
     expect(fetchFn).toHaveBeenCalledWith(
       'http://localhost:4000/v1/dispatch/assignments/asgn%2F123/ack',
       expect.objectContaining({
         method: 'POST',
         credentials: 'include',
+        headers: expect.objectContaining({
+          'X-Unit-Id': 'UNIT-1',
+        }),
         body: JSON.stringify({ assignmentId: 'asgn/123', accepted: true }),
       })
     );
@@ -264,5 +268,28 @@ describe('API response schema normalization', () => {
       incidentSummary: null,
       aiSeverity: null,
     });
+  });
+
+  it('normalizes empty or omitted trackingToken on deduplicated manual intake responses', () => {
+    const withEmptyToken = ManualIntakeResponseSchema.parse({
+      incidentId: 'inc-dedup-1',
+      status: 'new',
+      trackingToken: '',
+      deduplicated: true,
+    });
+    expect(withEmptyToken).toEqual({
+      incidentId: 'inc-dedup-1',
+      status: 'new',
+      trackingToken: undefined,
+      deduplicated: true,
+    });
+
+    const withOmittedToken = ManualIntakeResponseSchema.parse({
+      incidentId: 'inc-dedup-2',
+      status: 'new',
+      deduplicated: true,
+    });
+    expect(withOmittedToken.trackingToken).toBeUndefined();
+    expect(withOmittedToken.deduplicated).toBe(true);
   });
 });

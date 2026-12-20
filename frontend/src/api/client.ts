@@ -134,6 +134,7 @@ export interface TriggerDispatchInput {
 export interface AcknowledgeAssignmentInput {
   readonly accepted?: boolean;
   readonly notes?: string;
+  readonly unitId?: string;
 }
 
 export interface AcknowledgeAssignmentResponse {
@@ -452,11 +453,13 @@ export class OrbitApiClient {
       z.object({ assignment: ResponderAssignmentSnapshotSchema }),
       z.object({ status: z.string().optional() }).transform(() => ({ assignment: null })),
     ]);
+    const unitId = input.unitId?.trim();
     return this.request(
       `/v1/dispatch/assignments/${encodeURIComponent(assignmentId)}/ack`,
       responseSchema,
       {
         method: 'POST',
+        ...(unitId !== undefined && unitId.length > 0 ? { headers: { 'X-Unit-Id': unitId } } : {}),
         body: {
           assignmentId,
           accepted: input.accepted ?? true,
