@@ -179,6 +179,7 @@ describe('domain constants and state machines', () => {
     expect(DISPATCH_ATTEMPT_STATUSES).toEqual([
       'pending',
       'calling',
+      'ringing',
       'succeeded',
       'failed',
       'no_response',

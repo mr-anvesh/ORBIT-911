@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import {
   CorrelationIdSchema,
   DomainError,
@@ -140,6 +141,53 @@ export function extractVerifiedGrpcClaims(metadata: Metadata): ExtractedGrpcClai
   };
 }
 
+export const INTERNAL_SERVICE_TOKEN_HEADER = 'x-orbit-internal-token';
+
+function resolveConfiguredInternalSecret(explicit?: string): string | undefined {
+  const raw = explicit ?? process.env['INTERNAL_SERVICE_SECRET'];
+  const trimmed = raw?.trim();
+  return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Attaches the configured internal service authentication token to outbound gRPC metadata.
+ */
+export function attachInternalServiceToken(metadata: Metadata, secret?: string): Metadata {
+  const token = resolveConfiguredInternalSecret(secret);
+  if (token !== undefined) {
+    metadata.set(INTERNAL_SERVICE_TOKEN_HEADER, token);
+  }
+  return metadata;
+}
+
+/**
+ * Verifies the internal service authentication token on inbound gRPC metadata when
+ * `INTERNAL_SERVICE_SECRET` is configured or when running in production.
+ */
+export function verifyInternalServiceToken(metadata: Metadata, expectedSecret?: string): void {
+  const configured = resolveConfiguredInternalSecret(expectedSecret);
+  if (configured === undefined) {
+    if (process.env['NODE_ENV'] === 'production') {
+      throw createGrpcError(
+        GrpcStatus.UNAUTHENTICATED,
+        'INTERNAL_SERVICE_SECRET must be configured in production'
+      );
+    }
+    return;
+  }
+
+  const provided = readStrictMetadataString(metadata, INTERNAL_SERVICE_TOKEN_HEADER);
+  if (provided === undefined) {
+    throw createGrpcError(GrpcStatus.UNAUTHENTICATED, 'Missing internal service authentication');
+  }
+
+  const expectedBuf = Buffer.from(configured, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length || !timingSafeEqual(expectedBuf, providedBuf)) {
+    throw createGrpcError(GrpcStatus.UNAUTHENTICATED, 'Invalid internal service authentication');
+  }
+}
+
 /**
  * Requires verified user identity metadata and optionally enforces an allowlist of roles.
  */
@@ -147,6 +195,7 @@ export function requireGrpcClaims(
   metadata: Metadata,
   allowedRoles?: readonly UserRole[]
 ): VerifiedGrpcClaims {
+  verifyInternalServiceToken(metadata);
   const claims = extractVerifiedGrpcClaims(metadata);
   if (
     claims.userId === undefined ||
@@ -199,5 +248,5 @@ export function createGrpcClaimsMetadata(
       : {}),
   };
 
-  return createOrbitMetadata(orbitClaims);
+  return attachInternalServiceToken(createOrbitMetadata(orbitClaims));
 }

@@ -16,6 +16,7 @@ export const AssignmentStatusSchema = z.enum(ASSIGNMENT_STATUSES);
 export const DISPATCH_ATTEMPT_STATUSES = [
   'pending',
   'calling',
+  'ringing',
   'succeeded',
   'failed',
   'no_response',
@@ -43,7 +44,8 @@ export const DISPATCH_ATTEMPT_TRANSITIONS: Record<
   readonly DispatchAttemptStatus[]
 > = {
   pending: ['calling', 'failed', 'unknown'],
-  calling: ['succeeded', 'failed', 'no_response', 'unknown'],
+  calling: ['ringing', 'succeeded', 'failed', 'no_response', 'unknown'],
+  ringing: ['succeeded', 'failed', 'no_response', 'unknown'],
   unknown: ['succeeded', 'failed', 'no_response'],
   succeeded: [],
   failed: [],
