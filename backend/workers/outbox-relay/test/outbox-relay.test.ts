@@ -273,7 +273,7 @@ describe('@orbit/outbox-relay', () => {
     const result = await worker.runOnce();
 
     expect(result.claimedCount).toBe(5);
-    expect(result.publishedIds).toEqual([UUID_1, UUID_5, UUID_2, UUID_3, UUID_4]);
+    expect(result.publishedIds).toEqual([UUID_1, UUID_2, UUID_3, UUID_4, UUID_5]);
     expect(result.releasedIds).toEqual([]);
     expect(result.deadLetteredIds).toEqual([]);
 
@@ -283,8 +283,8 @@ describe('@orbit/outbox-relay', () => {
     ).toEqual([
       { queue: SQS_QUEUE_NAMES.INCIDENT_CREATED, ids: [UUID_1, UUID_5] },
       { queue: SQS_QUEUE_NAMES.EMERGENCY_DISPATCH, ids: [UUID_2] },
+      { queue: SQS_QUEUE_NAMES.NOTIFICATION_SEND, ids: [UUID_2, UUID_4] },
       { queue: SQS_QUEUE_NAMES.LOCATION_GEOCODING, ids: [UUID_3] },
-      { queue: SQS_QUEUE_NAMES.NOTIFICATION_SEND, ids: [UUID_4] },
     ]);
 
     for (const seed of events) {
@@ -300,6 +300,95 @@ describe('@orbit/outbox-relay', () => {
       'outbox_relay_events_published_total{queue="incident-created",service="outbox-relay"} 2'
     );
     expect(metricsText).toContain('outbox_lag_seconds{service="outbox-relay"} 5');
+  });
+
+  it('fans out dispatch.attempt_requested to both queues and releases lease if one queue fails', async () => {
+    const repository = new InMemoryOutboxRelayRepository(
+      [
+        {
+          id: UUID_2,
+          aggregateType: 'dispatch',
+          aggregateId: UUID_3,
+          eventType: 'dispatch.attempt_requested',
+          payload: makeDispatchAttemptEvent(UUID_2) as unknown as Prisma.JsonValue,
+          createdAt: BASE_TIME,
+        },
+      ],
+      { now: () => BASE_TIME }
+    );
+
+    const attemptedQueues: Array<SqsQueueName | undefined> = [];
+    const partialFailPublisher: OutboxBatchPublisher = {
+      async publishBatch(messages) {
+        const queue = messages[0]?.targetQueue;
+        attemptedQueues.push(queue);
+
+        if (queue === SQS_QUEUE_NAMES.NOTIFICATION_SEND) {
+          return {
+            succeeded: [],
+            failed: messages.map((msg) => ({
+              id: msg.id,
+              queue,
+              code: 'InternalError',
+              message: 'notification-send temporarily unavailable',
+              senderFault: false,
+            })),
+            succeededIds: [],
+            failedIds: messages.map((msg) => msg.id),
+          };
+        }
+
+        const succeeded = messages.map((msg) => ({
+          id: msg.id,
+          queue: queue ?? SQS_QUEUE_NAMES.EMERGENCY_DISPATCH,
+          messageId: `sqs-${msg.id}`,
+        }));
+        return {
+          succeeded,
+          failed: [],
+          succeededIds: succeeded.map((entry) => entry.id),
+          failedIds: [],
+        };
+      },
+    };
+
+    const worker = createOutboxRelayWorker({
+      config: makeConfig(),
+      repository,
+      publisher: partialFailPublisher,
+      logger: makeSilentLogger(),
+      now: () => BASE_TIME,
+    });
+
+    const partialResult = await worker.runOnce();
+    expect(attemptedQueues).toEqual([
+      SQS_QUEUE_NAMES.EMERGENCY_DISPATCH,
+      SQS_QUEUE_NAMES.NOTIFICATION_SEND,
+    ]);
+    expect(partialResult.publishedIds).toEqual([]);
+    expect(partialResult.releasedIds).toEqual([UUID_2]);
+    expect(partialResult.deadLetteredIds).toEqual([]);
+    expect(repository.getRecord(UUID_2)?.publishedAt).toBeNull();
+    expect(repository.getRecord(UUID_2)?.leaseOwner).toBeNull();
+    expect(repository.getRecord(UUID_2)?.leaseUntil).toBeNull();
+
+    const retryPublisher = new RecordingPublisher();
+    const retryWorker = createOutboxRelayWorker({
+      config: makeConfig({ workerId: 'test-worker-retry' }),
+      repository,
+      publisher: retryPublisher,
+      logger: makeSilentLogger(),
+      now: () => BASE_TIME,
+    });
+
+    const retryResult = await retryWorker.runOnce();
+    expect(retryResult.publishedIds).toEqual([UUID_2]);
+    expect(retryResult.releasedIds).toEqual([]);
+    expect(retryPublisher.batches.map((b) => b.queue)).toEqual([
+      SQS_QUEUE_NAMES.EMERGENCY_DISPATCH,
+      SQS_QUEUE_NAMES.NOTIFICATION_SEND,
+    ]);
+    expect(repository.getRecord(UUID_2)?.publishedAt).toEqual(BASE_TIME);
   });
 
   it('marks only succeeded IDs published and releases leases for failed or omitted IDs', async () => {

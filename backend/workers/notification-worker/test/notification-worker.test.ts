@@ -354,6 +354,11 @@ describe('HttpNotificationDispatcher', () => {
       sesFromEmail: 'noreply@orbit.example',
       sesToEmail: 'ops@orbit.example',
       sesEndpoint: 'https://ses.internal.example/send',
+      awsRegion: 'us-west-2',
+      awsAccessKeyId: 'AKIAEXAMPLE123456789',
+      awsSecretAccessKey: 'secret-example-key',
+      awsSessionToken: 'session-token-example',
+      now: () => new Date('2026-12-20T01:02:03.000Z'),
       fetchFn,
     });
 
@@ -389,6 +394,55 @@ describe('HttpNotificationDispatcher', () => {
     expect(String(calls[0]?.init.body)).toContain('Action=Publish');
     expect(calls[1]?.url).toBe('https://ses.internal.example/send');
     expect(String(calls[1]?.init.body)).toContain('ops@orbit.example');
+
+    const snsHeaders = calls[0]?.init.headers as Record<string, string>;
+    expect(snsHeaders['Authorization']).toMatch(
+      /^AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123456789\/20261220\/us-west-2\/sns\/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/
+    );
+    expect(snsHeaders['x-amz-date']).toBe('20261220T010203Z');
+    expect(snsHeaders['x-amz-content-sha256']).toMatch(/^[0-9a-f]{64}$/);
+    expect(snsHeaders['x-amz-security-token']).toBe('session-token-example');
+
+    const sesHeaders = calls[1]?.init.headers as Record<string, string>;
+    expect(sesHeaders['Authorization']).toMatch(
+      /^AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123456789\/20261220\/us-west-2\/ses\/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/
+    );
+    expect(sesHeaders['x-amz-date']).toBe('20261220T010203Z');
+    expect(sesHeaders['x-amz-content-sha256']).toMatch(/^[0-9a-f]{64}$/);
+    expect(sesHeaders['x-amz-security-token']).toBe('session-token-example');
+  });
+
+  it('throws PROVIDER_UNAVAILABLE in production when AWS credentials are missing', async () => {
+    const fetchFn = vi.fn(async () => new Response('', { status: 200 }));
+    const dispatcher = new HttpNotificationDispatcher({
+      nodeEnv: 'production',
+      dryRun: false,
+      snsTopicArn: 'arn:aws:sns:us-east-1:123456789012:orbit-alerts',
+      snsEndpoint: 'https://sns.internal.example/publish',
+      sesFromEmail: 'noreply@orbit.example',
+      sesEndpoint: 'https://ses.internal.example/send',
+      fetchFn,
+    });
+
+    const baseMessage: Omit<NotificationMessage, 'channel'> = {
+      eventId: makeUuid(105),
+      eventType: 'incident.approved',
+      correlationId: 'corr-105',
+      jurisdictionId: JURISDICTION_A,
+      incidentId: INCIDENT_A,
+      severity: 'high',
+      subject: 'Approved',
+      body: 'Dispatching',
+      occurredAt: OCCURRED_AT,
+    };
+
+    await expect(dispatcher.send({ ...baseMessage, channel: 'sns' })).rejects.toMatchObject({
+      code: 'PROVIDER_UNAVAILABLE',
+    });
+    await expect(dispatcher.send({ ...baseMessage, channel: 'ses' })).rejects.toMatchObject({
+      code: 'PROVIDER_UNAVAILABLE',
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 
   it('throws PROVIDER_UNAVAILABLE on non-2xx HTTP response', async () => {
@@ -398,6 +452,8 @@ describe('HttpNotificationDispatcher', () => {
       dryRun: false,
       snsTopicArn: 'arn:aws:sns:us-east-1:123456789012:orbit-alerts',
       snsEndpoint: 'https://sns.internal.example/publish',
+      awsAccessKeyId: 'AKIAEXAMPLE123456789',
+      awsSecretAccessKey: 'secret-example-key',
       fetchFn,
     });
 
@@ -510,7 +566,7 @@ describe('NotificationRouter', () => {
   it('skips duplicate eventIds idempotently without republishing or redispatching', async () => {
     const { client: publisher, published } = createFakePublisher();
     const { dispatcher, sent } = createFakeDispatcher();
-    const dedupStore = new InMemoryNotificationDedupStore({ maxEntries: 2 });
+    const dedupStore = new InMemoryNotificationDedupStore();
     const router = new NotificationRouter({ publisher, dispatcher, dedupStore });
 
     const [enriched] = makeAllFiveEvents();
@@ -530,9 +586,11 @@ describe('NotificationRouter', () => {
     expect(sent).toHaveLength(2);
 
     // Verify bounded eviction keeps store size capped.
-    expect(await dedupStore.tryAcquire(makeUuid(201))).toBe(true);
-    expect(await dedupStore.tryAcquire(makeUuid(202))).toBe(true);
-    expect(dedupStore.size()).toBe(2);
+    const boundedStore = new InMemoryNotificationDedupStore({ maxEntries: 2 });
+    expect(await boundedStore.tryAcquire(makeUuid(201))).toBe(true);
+    expect(await boundedStore.tryAcquire(makeUuid(202))).toBe(true);
+    expect(await boundedStore.tryAcquire(makeUuid(203))).toBe(true);
+    expect(boundedStore.size()).toBe(2);
   });
 
   it('supports Redis SET NX EX deduplication via RedisNotificationDedupStore', async () => {
@@ -697,15 +755,70 @@ describe('NotificationRouter', () => {
       code: 'PROVIDER_UNAVAILABLE',
     });
     expect(published).toHaveLength(2);
-    // Dedup lock must be released so SQS retry is not dropped as duplicate.
-    expect(dedupStore.size()).toBe(0);
+    // Main event dedup lock must be released so SQS retry runs, while succeeded ses channel stays recorded.
+    expect(dedupStore.size()).toBe(1);
+    expect(await dedupStore.tryAcquire(`${event.eventId}:channel:ses`)).toBe(false);
     expect(router.getBreakerState('sns')).toBe('open');
 
     // Retry while breaker is open must still throw in production instead of draining.
     await expect(router.route(event)).rejects.toMatchObject({
       code: 'PROVIDER_UNAVAILABLE',
     });
-    expect(dedupStore.size()).toBe(0);
+    expect(dedupStore.size()).toBe(1);
+  });
+
+  it('skips already-succeeded sns channel when retrying after ses failure', async () => {
+    const { client: publisher } = createFakePublisher();
+    let sesAttempts = 0;
+    const { dispatcher, sent } = createFakeDispatcher(async (message) => {
+      if (message.channel === 'ses') {
+        sesAttempts += 1;
+        if (sesAttempts === 1) {
+          throw new Error('Transient SES outage');
+        }
+      }
+      return {
+        provider: message.channel,
+        messageId: `${message.channel}:${message.eventId}`,
+        dryRun: false,
+      };
+    });
+
+    const dedupStore = new InMemoryNotificationDedupStore();
+    const router = new NotificationRouter({
+      publisher,
+      dispatcher,
+      dedupStore,
+      nodeEnv: 'production',
+      dryRun: false,
+      failureThreshold: 3,
+      resetTimeoutMs: 60_000,
+    });
+
+    const [event] = makeAllFiveEvents();
+    expect(event).toBeDefined();
+    if (event === undefined) {
+      return;
+    }
+
+    await expect(router.route(event)).rejects.toMatchObject({
+      code: 'PROVIDER_UNAVAILABLE',
+    });
+    expect(sent.map((m) => m.channel)).toEqual(['sns', 'ses']);
+
+    const retryResult = await router.route(event);
+    expect(retryResult.status).toBe('processed');
+    expect(retryResult.degraded).toBe(false);
+    expect(retryResult.deliveries.map((d) => ({ channel: d.channel, status: d.status }))).toEqual([
+      { channel: 'ses', status: 'sent' },
+    ]);
+    // SNS was skipped on retry; only SES was retried.
+    expect(sent.map((m) => m.channel)).toEqual(['sns', 'ses', 'ses']);
+
+    // Subsequent duplicate delivery is dropped completely.
+    const dupResult = await router.route(event);
+    expect(dupResult.status).toBe('duplicate');
+    expect(sent).toHaveLength(3);
   });
 
   it('drains unconfigured delivery failures cleanly in development', async () => {
