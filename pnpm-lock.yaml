@@ -307,6 +307,9 @@ importers:
       '@grpc/grpc-js':
         specifier: ^1.13.4
         version: 1.14.7
+      '@orbit/auth-middleware':
+        specifier: workspace:*
+        version: link:../../packages/auth-middleware
       '@orbit/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
