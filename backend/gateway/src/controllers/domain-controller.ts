@@ -25,6 +25,7 @@ import {
   parseIdempotencyKey,
   parseIncidentId,
   parseUnitId,
+  type AdminJwtClaims,
   type IdempotencyKey,
 } from '@orbit/contracts';
 import type { GatewayConfig } from '../config/index.js';
@@ -353,8 +354,23 @@ export function createDomainController(
     },
 
     async setResponderDuty(req: Request, res: Response): Promise<void> {
-      const caller = requireRequestAuth(req);
       const body = getValidatedBody(req, SetResponderDutyRequestSchema);
+      let caller: AdminJwtClaims | undefined;
+      const cookieToken = extractAdminCookieToken(req);
+      if (cookieToken !== undefined) {
+        try {
+          const verified = await jwksVerifier.verifyAdminJwt(cookieToken);
+          if (
+            verified.role === 'responder' ||
+            verified.role === 'admin' ||
+            verified.role === 'supervisor'
+          ) {
+            caller = verified;
+          }
+        } catch {
+          // Duty toggle does not require a cookie; ignore expired/invalid cookies.
+        }
+      }
       const response = await gatewayService.setResponderDuty(
         body,
         caller,

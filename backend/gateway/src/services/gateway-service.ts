@@ -30,6 +30,7 @@ import {
   type TrackingTokenResponse,
   type TriggerDispatchRequest,
   type UnitId,
+  type UserId,
   type VapiWebhookBody,
 } from '@orbit/contracts';
 import type { authV1, dispatchV1, incidentV1, intakeV1, locationV1 } from '@orbit/proto';
@@ -487,6 +488,19 @@ function extractVapiFields(
     rawPayloadJson: rawBody,
     receivedAt: new Date().toISOString(),
   };
+}
+
+function deriveAnonymousResponderId(jurisdictionId: JurisdictionId, unitId: UnitId): UserId {
+  const digest = createHash('sha256')
+    .update(`orbit:anonymous-responder:${jurisdictionId}:${unitId}`)
+    .digest();
+  const bytes = Uint8Array.from(digest.subarray(0, 16));
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Buffer.from(bytes).toString('hex');
+  return parseUserId(
+    `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+  );
 }
 
 export interface GatewayServiceOptions {
@@ -1086,20 +1100,39 @@ export class GatewayService {
 
   public async setResponderDuty(
     body: SetResponderDutyRequest,
-    caller: AdminJwtClaims,
+    caller: AdminJwtClaims | undefined,
     ctx: GrpcCallContext
   ): Promise<locationV1.SetResponderDutyResponse> {
     const location = requireServiceClient(this.clients.location, 'LocationService');
+    const resolvedCaller =
+      caller !== undefined
+        ? caller
+        : (() => {
+            if (this.defaultJurisdictionId === undefined) {
+              throw new DomainError({
+                code: 'VALIDATION_ERROR',
+                message:
+                  'DEFAULT_JURISDICTION_ID must be configured for unauthenticated duty updates',
+              });
+            }
+            return {
+              sub: deriveAnonymousResponderId(this.defaultJurisdictionId, body.unitId),
+              role: 'responder' as const,
+              jurisdictionId: this.defaultJurisdictionId,
+              unitId: body.unitId,
+            };
+          })();
+
     return location.setResponderDuty(
       {
-        responderId: caller.sub,
+        responderId: resolvedCaller.sub,
         unitId: body.unitId,
-        jurisdictionId: caller.jurisdictionId,
+        jurisdictionId: resolvedCaller.jurisdictionId,
         serviceType: body.serviceType,
         phoneNumber: body.phoneNumber ?? '',
         status: body.status,
       },
-      { ...ctx, caller, unitId: body.unitId }
+      { ...ctx, caller: resolvedCaller, unitId: body.unitId }
     );
   }
 

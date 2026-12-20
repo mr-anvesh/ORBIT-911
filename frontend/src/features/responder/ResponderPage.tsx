@@ -160,7 +160,11 @@ export function ResponderPage() {
         location: currentLocation ?? undefined,
       });
       if (result.status === 'on-duty') {
-        await apiClient.refreshAdminSession();
+        try {
+          await apiClient.refreshAdminSession();
+        } catch {
+          // Duty toggle does not require an authenticated session cookie.
+        }
       }
       setDutyStatus(result.status);
       if (result.status === 'off-duty') {

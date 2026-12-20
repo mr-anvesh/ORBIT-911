@@ -16,10 +16,14 @@ import {
 } from '@orbit/proto';
 import type { GatewayConfig } from '../config/index.js';
 
+export type GrpcCallerClaims = Pick<AdminJwtClaims, 'sub' | 'role' | 'jurisdictionId'> & {
+  readonly unitId?: UnitId;
+};
+
 export interface GrpcCallContext {
   readonly correlationId: string;
   readonly traceparent?: string;
-  readonly caller?: AdminJwtClaims;
+  readonly caller?: GrpcCallerClaims;
   readonly unitId?: UnitId;
   readonly deadlineMs?: number;
 }

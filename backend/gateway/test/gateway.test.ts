@@ -826,4 +826,90 @@ describe('@orbit/gateway integration', () => {
     expect(missingRoute.status).toBe(404);
     expect(missingRoute.body.error.code).toBe('NOT_FOUND');
   });
+
+  it('allows POST /v1/responders/me/duty without a cookie or with a stale cookie', async () => {
+    const capturedCalls: Array<{
+      responderId: string;
+      jurisdictionId: string;
+      role: string | undefined;
+      status: string;
+    }> = [];
+
+    const locationStub: LocationGatewayClient = {
+      ingestLocation: async (req) => ({ accepted: true, rejectionReason: '', latestSeq: req.seq }),
+      findNearestFreeCandidates: async () => ({ candidates: [], fallbackUsed: false }),
+      computeRouteEta: async () => ({
+        durationSeconds: 0,
+        distanceMeters: 0,
+        encodedPolyline: '',
+        cached: false,
+        approximate: false,
+      }),
+      setResponderDuty: async (req, ctx) => {
+        capturedCalls.push({
+          responderId: req.responderId,
+          jurisdictionId: req.jurisdictionId,
+          role: ctx.caller?.role,
+          status: req.status,
+        });
+        return {
+          responderId: req.responderId,
+          unitId: req.unitId,
+          status: req.status,
+          updatedAt: '2026-12-20T00:00:00.000Z',
+        };
+      },
+    };
+
+    const app = createGatewayApp({
+      config: createTestConfig({ DEFAULT_JURISDICTION_ID: JURISDICTION_ID }),
+      clients: buildClients({ location: locationStub }),
+      logger: silentLogger,
+    });
+
+    const onDutyRes = await request(app)
+      .post('/v1/responders/me/duty')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send({
+        unitId: 'ALPHA-1',
+        serviceType: 'police',
+        status: 'on-duty',
+        phoneNumber: '+919457740019',
+      });
+    expect(onDutyRes.status).toBe(200);
+    expect(onDutyRes.body.unitId).toBe('ALPHA-1');
+    expect(onDutyRes.body.status).toBe('on-duty');
+
+    const offDutyRes = await request(app)
+      .post('/v1/responders/me/duty')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', 'orbit_admin_jwt=stale-invalid-token')
+      .send({
+        unitId: 'ALPHA-1',
+        serviceType: 'police',
+        status: 'off-duty',
+      });
+    expect(offDutyRes.status).toBe(200);
+    expect(offDutyRes.body.status).toBe('off-duty');
+
+    expect(capturedCalls).toHaveLength(2);
+    expect(capturedCalls[0]?.responderId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    expect(capturedCalls[0]?.responderId).toBe(capturedCalls[1]?.responderId);
+    expect(capturedCalls[0]?.jurisdictionId).toBe(JURISDICTION_ID);
+    expect(capturedCalls[0]?.role).toBe('responder');
+
+    // Location ingestion still enforces authentication cookie
+    const unauthLocRes = await request(app)
+      .post('/v1/responders/me/location')
+      .set('Origin', ALLOWED_ORIGIN)
+      .send({
+        lat: 28.6139,
+        lng: 77.209,
+        observedAt: '2026-12-20T00:00:00.000Z',
+        seq: 1,
+      });
+    expect(unauthLocRes.status).toBe(401);
+  });
 });

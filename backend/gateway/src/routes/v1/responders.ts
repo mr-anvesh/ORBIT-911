@@ -30,8 +30,6 @@ export function createResponderRoutes(deps: ResponderRoutesDeps): Router {
 
   router.post(
     '/me/duty',
-    deps.requireCookieAuth,
-    requireResponder,
     validateBody(SetResponderDutyRequestSchema),
     deps.controller.setResponderDuty
   );
