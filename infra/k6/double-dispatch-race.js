@@ -4,9 +4,8 @@ import { Counter, Trend } from 'k6/metrics';
 
 /**
  * Phase 4 concurrency gate: 2 dispatchers racing to dispatch the same incident/unit.
- * Asserts zero double-dispatch (exactly 1 reserved winner; loser either gets 409 or
- * returns 2xx with a non-empty coverage array where every entry has status no_unit_available)
- * and < 1s p95 latency.
+ * Asserts zero double-dispatch (exactly 1 reserved winner; loser returns HTTP 409
+ * with JSON error.code === "CONFLICT") and < 1s p95 latency.
  *
  * Required env:
  *   INCIDENT_ID             Approved incident UUID ready for dispatch
@@ -133,19 +132,26 @@ export default function () {
         continue;
       }
       const reservedCount = coverage.filter((c) => c.status === 'reserved').length;
-      const noUnitCount = coverage.filter((c) => c.status === 'no_unit_available').length;
       if (reservedCount === 1) {
         winners += 1;
         dispatchWinners.add(1);
-      } else if (reservedCount === 0 && noUnitCount === coverage.length) {
+      } else {
+        dispatchUnexpected.add(1);
+      }
+    } else if (res.status === 409) {
+      let body = null;
+      try {
+        body = JSON.parse(res.body || 'null');
+      } catch {
+        dispatchUnexpected.add(1);
+        continue;
+      }
+      if (body && body.error && body.error.code === 'CONFLICT') {
         conflicts += 1;
         dispatchConflicts.add(1);
       } else {
         dispatchUnexpected.add(1);
       }
-    } else if (res.status === 409) {
-      conflicts += 1;
-      dispatchConflicts.add(1);
     } else {
       dispatchUnexpected.add(1);
     }
@@ -153,6 +159,6 @@ export default function () {
 
   check(responses, {
     'exactly one dispatch reserved a unit': () => winners === 1,
-    'exactly one dispatch conflicted or saw no unit available': () => conflicts === 1,
+    'exactly one dispatch returned 409 CONFLICT': () => conflicts === 1,
   });
 }

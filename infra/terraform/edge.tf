@@ -1,5 +1,6 @@
 locals {
-  alb_origin_domain = var.alb_origin_hostname != "" ? var.alb_origin_hostname : aws_lb.edge.dns_name
+  alb_origin_domain   = var.alb_origin_hostname != "" ? var.alb_origin_hostname : aws_lb.edge.dns_name
+  active_listener_arn = var.alb_certificate_arn != "" ? aws_lb_listener.https[0].arn : aws_lb_listener.http.arn
 }
 
 # -----------------------------------------------------------------------------
@@ -92,7 +93,8 @@ resource "aws_lb_listener" "http" {
   protocol          = "HTTP"
 
   default_action {
-    type = var.alb_certificate_arn != "" ? "redirect" : "fixed-response"
+    type             = var.alb_certificate_arn != "" ? "redirect" : "forward"
+    target_group_arn = var.alb_certificate_arn == "" ? aws_lb_target_group.gateway.arn : null
 
     dynamic "redirect" {
       for_each = var.alb_certificate_arn != "" ? [1] : []
@@ -100,15 +102,6 @@ resource "aws_lb_listener" "http" {
         port        = "443"
         protocol    = "HTTPS"
         status_code = "HTTP_301"
-      }
-    }
-
-    dynamic "fixed_response" {
-      for_each = var.alb_certificate_arn == "" ? [1] : []
-      content {
-        content_type = "text/plain"
-        message_body = "Configure alb_certificate_arn to enable HTTPS listener routing."
-        status_code  = "404"
       }
     }
   }
@@ -130,9 +123,7 @@ resource "aws_lb_listener" "https" {
 }
 
 resource "aws_lb_listener_rule" "api_v1" {
-  count = var.alb_certificate_arn != "" ? 1 : 0
-
-  listener_arn = aws_lb_listener.https[0].arn
+  listener_arn = local.active_listener_arn
   priority     = 10
 
   action {
@@ -148,9 +139,7 @@ resource "aws_lb_listener_rule" "api_v1" {
 }
 
 resource "aws_lb_listener_rule" "realtime_ws" {
-  count = var.alb_certificate_arn != "" ? 1 : 0
-
-  listener_arn = aws_lb_listener.https[0].arn
+  listener_arn = local.active_listener_arn
   priority     = 20
 
   action {

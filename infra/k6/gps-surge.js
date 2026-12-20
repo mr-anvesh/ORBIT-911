@@ -1,5 +1,5 @@
 import http from 'k6/http';
-import { check } from 'k6';
+import { check, fail } from 'k6';
 import exec from 'k6/execution';
 import { Counter, Rate, Trend } from 'k6/metrics';
 
@@ -13,6 +13,7 @@ import { Counter, Rate, Trend } from 'k6/metrics';
  * Optional env:
  *   RESPONDER_COOKIES    Comma-separated Cookie header values indexed by VU (avoids seq collisions)
  *   UNIT_IDS             Comma-separated X-Unit-Id values indexed by VU (avoids seq collisions)
+ *   ALLOW_SHARED_IDENTITY Set to "true" to permit fewer identities than MAX_VUS (default: false)
  *   GPS_RATE             Requests per second (default: 10000)
  *   DURATION             Steady-state duration (default: 60s)
  *   PRE_ALLOCATED_VUS    Initial VU pool (default: 500)
@@ -66,11 +67,29 @@ export const options = {
   },
 };
 
+export function setup() {
+  if (
+    RESPONDER_COOKIES.length > 0 &&
+    UNIT_IDS.length > 0 &&
+    RESPONDER_COOKIES.length !== UNIT_IDS.length
+  ) {
+    fail(
+      `RESPONDER_COOKIES (${RESPONDER_COOKIES.length}) and UNIT_IDS (${UNIT_IDS.length}) must have the same length`
+    );
+  }
+  const identityPool = UNIT_IDS.length > 0 ? UNIT_IDS : COOKIE_POOL;
+  if (identityPool.length < MAX_VUS && __ENV.ALLOW_SHARED_IDENTITY !== 'true') {
+    fail(
+      `Identity pool has ${identityPool.length} entries for MAX_VUS=${MAX_VUS}; provide at least ${MAX_VUS} unique RESPONDER_COOKIES or UNIT_IDS, or set ALLOW_SHARED_IDENTITY=true`
+    );
+  }
+}
+
 export default function () {
-  // Monotonic sequence per VU so location-service accepts every ping in order across runs.
-  const seq = SEQ_BASE + exec.vu.iterationInInstance + 1;
   const vuId = exec.vu.idInTest;
   const vuIndex = vuId - 1;
+  // Non-overlapping monotonic sequence per VU so location-service accepts every ping in order across runs.
+  const seq = SEQ_BASE + vuId * 1_000_000_000 + exec.vu.iterationInInstance + 1;
 
   const lat = 28.6139 + ((vuId % 100) - 50) * 0.001 + (seq % 20) * 0.0001;
   const lng = 77.209 + ((vuId % 100) - 50) * 0.001 + (seq % 20) * 0.0001;
