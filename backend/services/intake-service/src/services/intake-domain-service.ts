@@ -203,20 +203,24 @@ export class IntakeDomainService {
       outboxEvent,
     });
 
-    const nowSec = Math.floor(currentMs / 1000);
-    const signed = await this.tokenSigner.signIncidentToken({
-      incidentId: result.incidentId,
-      correlationId: result.correlationId,
-      jurisdictionId: result.jurisdictionId,
-      ttlSeconds: this.config.trackingTokenTtlSeconds,
-      nowSec,
-    });
+    let trackingToken = '';
+    if (!result.deduplicated) {
+      const nowSec = Math.floor(currentMs / 1000);
+      const signed = await this.tokenSigner.signIncidentToken({
+        incidentId: result.incidentId,
+        correlationId: result.correlationId,
+        jurisdictionId: result.jurisdictionId,
+        ttlSeconds: this.config.trackingTokenTtlSeconds,
+        nowSec,
+      });
+      trackingToken = signed.trackingToken;
+    }
 
     return {
       incidentId: result.incidentId,
       deduplicated: result.deduplicated,
       status: result.status,
-      trackingToken: signed.trackingToken,
+      trackingToken,
     };
   }
 }

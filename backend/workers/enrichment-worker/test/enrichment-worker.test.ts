@@ -465,11 +465,12 @@ describe('PrismaEnrichmentRepository', () => {
             jurisdictionId: JURISDICTION_ID,
             status: 'new',
             aiStatus: 'pending',
+            version: 1,
           };
         },
-        async update(args) {
+        async updateMany(args) {
           updatedArgs.push(args);
-          return {};
+          return { count: 1 };
         },
       },
       outboxEvent: {
@@ -523,12 +524,126 @@ describe('PrismaEnrichmentRepository', () => {
     expect(result.updated).toBe(true);
     expect(result.incidentStatus).toBe('ai_analyzed');
     expect(updatedArgs).toHaveLength(1);
+    expect(updatedArgs[0]).toMatchObject({
+      where: {
+        id: INCIDENT_ID,
+        status: { in: ['new', 'ai_analyzed'] },
+        version: 1,
+      },
+      data: {
+        status: 'ai_analyzed',
+        version: { increment: 1 },
+      },
+    });
     expect(executedSql).toHaveLength(1);
     expect(executedSql[0]).toContain('caller_point');
     expect(executedSql[0]).toContain('ST_MakePoint');
     expect(createdOutbox).toHaveLength(1);
     expect(createdOutbox[0]?.eventType).toBe('incident.enriched');
     expect(() => IncidentEnrichedEventV1Schema.parse(createdOutbox[0]?.payload)).not.toThrow();
+  });
+
+  it('skips cleanly without overwriting or emitting outbox event on concurrent status/version change', async () => {
+    let executedRawCalls = 0;
+    let outboxCalls = 0;
+    const liveRow = {
+      id: INCIDENT_ID,
+      jurisdictionId: JURISDICTION_ID,
+      status: 'new',
+      aiStatus: 'pending',
+      version: 1,
+    };
+
+    const tx: EnrichmentTransactionClient = {
+      incident: {
+        async findUnique() {
+          // Snapshot returned to worker before concurrent dispatcher update.
+          return { ...liveRow };
+        },
+        async updateMany(args) {
+          // Simulate dispatcher approving incident concurrently (status='approved', version=2).
+          liveRow.status = 'approved';
+          liveRow.version = 2;
+
+          const where = args.where;
+          const allowedStatuses =
+            where?.status && typeof where.status === 'object' && 'in' in where.status
+              ? (where.status.in ?? [])
+              : [];
+          const matches =
+            where?.id === liveRow.id &&
+            where?.version === liveRow.version &&
+            allowedStatuses.includes(liveRow.status);
+          return { count: matches ? 1 : 0 };
+        },
+      },
+      outboxEvent: {
+        async create() {
+          outboxCalls += 1;
+          throw new Error('Should not insert outbox event when updateMany matches 0 rows');
+        },
+      },
+      async $executeRaw() {
+        executedRawCalls += 1;
+        return 1;
+      },
+    };
+
+    const repository = new PrismaEnrichmentRepository({
+      async $transaction(fn) {
+        return fn(tx);
+      },
+    });
+
+    const result = await repository.updateIncidentEnrichmentAtomic({
+      incidentId: INCIDENT_ID,
+      jurisdictionId: JURISDICTION_ID,
+      correlationId: CORRELATION_ID,
+      aiStatus: 'completed',
+      aiClassification: 'fire',
+      aiSeverity: 'critical',
+      aiSummary: 'Stale enrichment result.',
+      aiRecommendedDispatch: ['fire'],
+      aiNotes: 'Should not overwrite dispatcher decision',
+      callerLocation: { lat: 28.6139, lng: 77.209, address: 'India Gate, New Delhi' },
+    });
+
+    expect(result).toEqual({
+      updated: false,
+      incidentStatus: 'new',
+      outboxEventId: null,
+      event: null,
+    });
+    expect(liveRow.status).toBe('approved');
+    expect(liveRow.version).toBe(2);
+    expect(executedRawCalls).toBe(0);
+    expect(outboxCalls).toBe(0);
+
+    // Also verify already-approved incidents are skipped before mutating in-memory state.
+    const inMemory = new InMemoryEnrichmentRepository();
+    inMemory.seedIncident({
+      id: INCIDENT_ID,
+      jurisdictionId: JURISDICTION_ID,
+      status: 'approved',
+      aiStatus: 'pending',
+      version: 2,
+    });
+    const skipped = await inMemory.updateIncidentEnrichmentAtomic({
+      incidentId: INCIDENT_ID,
+      jurisdictionId: JURISDICTION_ID,
+      correlationId: CORRELATION_ID,
+      aiStatus: 'completed',
+      aiClassification: 'fire',
+      aiSeverity: 'high',
+      aiSummary: 'Late AI result',
+      aiRecommendedDispatch: ['fire'],
+      aiNotes: null,
+      callerLocation: null,
+    });
+    expect(skipped.updated).toBe(false);
+    expect(skipped.incidentStatus).toBe('approved');
+    expect(inMemory.getIncident(INCIDENT_ID)?.version).toBe(2);
+    expect(inMemory.getOutboxEvents()).toEqual([]);
   });
 });
 

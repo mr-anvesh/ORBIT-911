@@ -1119,4 +1119,116 @@ describe('@orbit/location-service gRPC microservice', () => {
     expect(last?.unitId).toBe(UNIT_A);
     expect(last?.serviceType).toBe('ambulance');
   });
+
+  it('prevents another responder or jurisdiction from hijacking an existing unitId via SetResponderDuty', async () => {
+    const authMetadata = makeAuthMetadata();
+    const otherJurisdictionId = parseJurisdictionId('99999999-9999-4999-8999-999999999999');
+    const guardedUnit = parseUnitId('POL-GUARD-01');
+
+    await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: guardedUnit,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        phoneNumber: '+15551112222',
+        status: 'on-duty',
+      },
+      authMetadata
+    );
+
+    // Different responderId attempting to hijack guardedUnit -> PERMISSION_DENIED
+    await expect(
+      unaryCall(
+        locationClient.setResponderDuty.bind(locationClient),
+        {
+          responderId: RESPONDER_B,
+          unitId: guardedUnit,
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'fire',
+          phoneNumber: '+15559998888',
+          status: 'off-duty',
+        },
+        authMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.PERMISSION_DENIED });
+
+    // Same responderId attempting to move guardedUnit to another jurisdiction -> PERMISSION_DENIED
+    await expect(
+      unaryCall(
+        locationClient.setResponderDuty.bind(locationClient),
+        {
+          responderId: RESPONDER_A,
+          unitId: guardedUnit,
+          jurisdictionId: otherJurisdictionId,
+          serviceType: 'police',
+          phoneNumber: '+15551112222',
+          status: 'on-duty',
+        },
+        authMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.PERMISSION_DENIED });
+
+    // Original owner mapping and serviceType remain untouched
+    expect(await repository.resolveResponderById(RESPONDER_A)).toEqual({
+      unitId: guardedUnit,
+      serviceType: 'police',
+    });
+    expect(await repository.resolveResponderServiceType(guardedUnit)).toBe('police');
+
+    // CompositeLocationRepository rejects hijack before invoking upsert
+    const observedAt = new Date('2026-12-20T00:00:00.000Z');
+    const upsertMock = vi.fn();
+    const prismaStub: LocationPrismaClient = {
+      responder: {
+        findUnique: async () => ({
+          id: RESPONDER_A,
+          unitId: guardedUnit,
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          phoneNumber: '+15551112222',
+          status: 'on-duty',
+          createdAt: observedAt,
+          updatedAt: observedAt,
+        }),
+        upsert: upsertMock,
+        findMany: async () => [],
+      },
+      $queryRaw: async <T>(): Promise<T> => [] as unknown as T,
+      $executeRaw: async () => 0,
+    };
+
+    const composite = new CompositeLocationRepository({
+      redis: null,
+      prisma: prismaStub,
+      logger: createLogger({ service: 'composite-hijack-test', level: 'silent' }),
+    });
+
+    await expect(
+      composite.upsertResponderDuty({
+        responderId: RESPONDER_B,
+        unitId: guardedUnit,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'fire',
+        phoneNumber: '+15559998888',
+        status: 'off-duty',
+        updatedAt: observedAt,
+      })
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+    await expect(
+      composite.upsertResponderDuty({
+        responderId: RESPONDER_A,
+        unitId: guardedUnit,
+        jurisdictionId: otherJurisdictionId,
+        serviceType: 'police',
+        phoneNumber: '+15551112222',
+        status: 'on-duty',
+        updatedAt: observedAt,
+      })
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+    expect(upsertMock).not.toHaveBeenCalled();
+  });
 });

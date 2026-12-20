@@ -200,6 +200,8 @@ export interface NotificationRouterOptions {
   readonly publisher: PubSubPublisherClient;
   readonly dispatcher: NotificationDispatcher;
   readonly dedupStore: NotificationDedupStore;
+  readonly nodeEnv?: 'development' | 'test' | 'production';
+  readonly dryRun?: boolean;
   readonly logger?: Logger;
   readonly snsCircuitBreaker?: CircuitBreaker;
   readonly sesCircuitBreaker?: CircuitBreaker;
@@ -496,6 +498,37 @@ export function mapNotificationEvent(
       };
     }
 
+    case 'dispatch.attempt_requested': {
+      const severity: NotificationSeverity = 'high';
+      const subject = `[ORBIT][HIGH] Dispatch requested for unit ${event.payload.unitId} (incident ${event.payload.incidentId})`;
+      const body = [
+        `Unit ${event.payload.unitId} (responder ${event.payload.responderId}) has a reserved assignment ${event.payload.assignmentId} for incident ${event.payload.incidentId}.`,
+        `Service type: ${event.payload.serviceType}`,
+        `Attempt ID: ${event.payload.attemptId}`,
+        `Deadline: ${event.payload.deadlineAt}`,
+      ].join('\n');
+
+      return {
+        realtimeTargets: [
+          {
+            channel: realtimeUnitChannel(event.payload.unitId),
+            event: WsServerEventSchema.parse({
+              type: 'assignment.delta',
+              unitId: event.payload.unitId,
+              assignmentId: event.payload.assignmentId,
+              incidentId: event.payload.incidentId,
+              status: 'reserved',
+              seq,
+              timestamp: event.occurredAt,
+            }),
+          },
+        ],
+        notifications: [
+          createNotificationMessage(event, { channel: 'sns', severity, subject, body }),
+        ],
+      };
+    }
+
     case 'dispatch.acknowledged': {
       const severity: NotificationSeverity = 'medium';
       const subject = `[ORBIT][MEDIUM] Unit ${event.payload.unitId} acknowledged incident ${event.payload.incidentId}`;
@@ -545,6 +578,8 @@ export class NotificationRouter {
   private readonly publisher: PubSubPublisherClient;
   private readonly dispatcher: NotificationDispatcher;
   private readonly dedupStore: NotificationDedupStore;
+  private readonly nodeEnv: 'development' | 'test' | 'production';
+  private readonly dryRun: boolean;
   private readonly logger: Logger | undefined;
   private readonly breakers: Readonly<Record<NotificationChannel, CircuitBreaker>>;
   private readonly nextSeq: () => number;
@@ -557,6 +592,8 @@ export class NotificationRouter {
     this.publisher = options.publisher;
     this.dispatcher = options.dispatcher;
     this.dedupStore = options.dedupStore;
+    this.nodeEnv = options.nodeEnv ?? 'development';
+    this.dryRun = options.dryRun ?? false;
     this.logger = options.logger;
     this.nextSeq = options.nextSeq ?? (() => ++this.seqCounter);
 
@@ -636,6 +673,26 @@ export class NotificationRouter {
         degraded = true;
       }
       deliveries.push(outcome);
+    }
+
+    if (degraded && this.nodeEnv === 'production' && !this.dryRun) {
+      const failedDeliveries = deliveries.filter(
+        (d) => d.status === 'failed' || d.status === 'degraded'
+      );
+      await this.dedupStore.release?.(event.eventId);
+      const summary = failedDeliveries
+        .map((d) => `${d.channel}:${d.reason ?? d.status}`)
+        .join(', ');
+      throw new DomainError({
+        code: 'PROVIDER_UNAVAILABLE',
+        message: `Notification delivery failed in production for event ${event.eventId} (${summary})`,
+        details: {
+          eventId: event.eventId,
+          eventType: event.eventType,
+          failedChannels: failedDeliveries.map((d) => d.channel),
+        },
+        ...(failedDeliveries[0]?.error !== undefined ? { cause: failedDeliveries[0].error } : {}),
+      });
     }
 
     return {

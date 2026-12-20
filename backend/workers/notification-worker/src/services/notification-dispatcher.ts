@@ -11,6 +11,7 @@ export const NOTIFICATION_EVENT_TYPES = [
   'incident.approved',
   'incident.rejected',
   'incident.resolved',
+  'dispatch.attempt_requested',
   'dispatch.acknowledged',
 ] as const;
 

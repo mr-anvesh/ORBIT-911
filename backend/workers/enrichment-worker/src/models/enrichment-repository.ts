@@ -74,7 +74,20 @@ export function buildIncidentEnrichedEvent(input: EnrichmentUpdateInput): Incide
   return IncidentEnrichedEventV1Schema.parse(payload);
 }
 
-function shouldSkipEnrichment(existingAiStatus: string, incomingAiStatus: AiStatus): boolean {
+const ENRICHABLE_INCIDENT_STATUSES: readonly IncidentStatus[] = ['new', 'ai_analyzed'];
+
+function isEnrichableStatus(status: string): boolean {
+  return ENRICHABLE_INCIDENT_STATUSES.includes(status as IncidentStatus);
+}
+
+function shouldSkipEnrichment(
+  existingStatus: string,
+  existingAiStatus: string,
+  incomingAiStatus: AiStatus
+): boolean {
+  if (!isEnrichableStatus(existingStatus)) {
+    return true;
+  }
   if (existingAiStatus === 'completed') {
     return true;
   }
@@ -92,6 +105,7 @@ export interface InMemoryIncidentRecord {
   readonly id: string;
   readonly jurisdictionId: string;
   readonly status: string;
+  readonly version: number;
   readonly aiStatus: string;
   readonly aiClassification: AiClassification | null;
   readonly aiSeverity: AiSeverity | null;
@@ -125,6 +139,7 @@ export class InMemoryEnrichmentRepository implements EnrichmentRepository {
       id: incident.id,
       jurisdictionId: incident.jurisdictionId,
       status: incident.status ?? 'new',
+      version: incident.version ?? 1,
       aiStatus: incident.aiStatus ?? 'pending',
       aiClassification: incident.aiClassification ?? null,
       aiSeverity: incident.aiSeverity ?? null,
@@ -155,7 +170,7 @@ export class InMemoryEnrichmentRepository implements EnrichmentRepository {
       });
     }
 
-    if (shouldSkipEnrichment(existing.aiStatus, input.aiStatus)) {
+    if (shouldSkipEnrichment(existing.status, existing.aiStatus, input.aiStatus)) {
       return {
         updated: false,
         incidentStatus: existing.status,
@@ -179,6 +194,7 @@ export class InMemoryEnrichmentRepository implements EnrichmentRepository {
     this.incidents.set(existing.id, {
       ...existing,
       status: nextStatus,
+      version: existing.version + 1,
       aiStatus: input.aiStatus,
       aiClassification: input.aiClassification,
       aiSeverity: input.aiSeverity,
@@ -211,15 +227,16 @@ export interface EnrichmentIncidentSnapshot {
   readonly jurisdictionId: string;
   readonly status: string;
   readonly aiStatus: string;
+  readonly version: number;
 }
 
 export interface EnrichmentTransactionClient extends OutboxTransactionClient, RawExecuteClient {
   incident: {
     findUnique(args: {
       where: { id: string };
-      select: { id: true; jurisdictionId: true; status: true; aiStatus: true };
+      select: { id: true; jurisdictionId: true; status: true; aiStatus: true; version: true };
     }): Promise<EnrichmentIncidentSnapshot | null>;
-    update(args: Prisma.IncidentUpdateArgs): Promise<unknown>;
+    updateMany(args: Prisma.IncidentUpdateManyArgs): Promise<Prisma.BatchPayload>;
   };
 }
 
@@ -241,7 +258,7 @@ export class PrismaEnrichmentRepository implements EnrichmentRepository {
     return withOutboxTransaction(this.prisma, async (tx) => {
       const existing = await tx.incident.findUnique({
         where: { id: input.incidentId },
-        select: { id: true, jurisdictionId: true, status: true, aiStatus: true },
+        select: { id: true, jurisdictionId: true, status: true, aiStatus: true, version: true },
       });
 
       if (existing === null) {
@@ -251,7 +268,43 @@ export class PrismaEnrichmentRepository implements EnrichmentRepository {
         });
       }
 
-      if (shouldSkipEnrichment(existing.aiStatus, input.aiStatus)) {
+      if (shouldSkipEnrichment(existing.status, existing.aiStatus, input.aiStatus)) {
+        return {
+          updated: false,
+          incidentStatus: existing.status,
+          outboxEventId: null,
+          event: null,
+        };
+      }
+
+      const nextStatus = resolveNextIncidentStatus(existing.status, input.aiStatus);
+
+      const updateResult = await tx.incident.updateMany({
+        where: {
+          id: existing.id,
+          status: { in: ['new', 'ai_analyzed'] },
+          version: existing.version,
+        },
+        data: {
+          status: nextStatus,
+          aiStatus: input.aiStatus,
+          aiClassification: input.aiClassification,
+          aiSeverity: input.aiSeverity,
+          aiSummary: input.aiSummary,
+          aiRecommendedDispatch: [...input.aiRecommendedDispatch],
+          aiNotes: input.aiNotes,
+          version: { increment: 1 },
+          ...(input.callerLocation !== null
+            ? {
+                callerLocation: {
+                  ...input.callerLocation,
+                } satisfies Prisma.InputJsonObject,
+              }
+            : {}),
+        },
+      });
+
+      if (updateResult.count === 0) {
         return {
           updated: false,
           incidentStatus: existing.status,
@@ -263,28 +316,6 @@ export class PrismaEnrichmentRepository implements EnrichmentRepository {
       const event = buildIncidentEnrichedEvent({
         ...input,
         jurisdictionId: existing.jurisdictionId,
-      });
-
-      const nextStatus = resolveNextIncidentStatus(existing.status, input.aiStatus);
-
-      await tx.incident.update({
-        where: { id: existing.id },
-        data: {
-          status: nextStatus,
-          aiStatus: input.aiStatus,
-          aiClassification: input.aiClassification,
-          aiSeverity: input.aiSeverity,
-          aiSummary: input.aiSummary,
-          aiRecommendedDispatch: [...input.aiRecommendedDispatch],
-          aiNotes: input.aiNotes,
-          ...(input.callerLocation !== null
-            ? {
-                callerLocation: {
-                  ...input.callerLocation,
-                } satisfies Prisma.InputJsonObject,
-              }
-            : {}),
-        },
       });
 
       if (input.callerLocation !== null) {

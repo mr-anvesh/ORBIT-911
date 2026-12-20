@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  DomainError,
   ServiceTypeSchema,
   parseJurisdictionId,
   parseResponderId,
@@ -219,8 +220,15 @@ export class InMemoryLocationRepository implements LocationRepository {
     const existing =
       existingByUnit !== undefined ? this.respondersById.get(existingByUnit) : undefined;
 
-    if (existing !== undefined && existing.responderId !== input.responderId) {
-      this.respondersById.delete(existing.responderId);
+    if (
+      existing !== undefined &&
+      (existing.responderId !== input.responderId ||
+        existing.jurisdictionId !== input.jurisdictionId)
+    ) {
+      throw new DomainError({
+        code: 'FORBIDDEN',
+        message: 'Responder does not own the requested unitId',
+      });
     }
 
     const record: ResponderRecord = {
@@ -433,6 +441,20 @@ export class CompositeLocationRepository implements LocationRepository {
   }
 
   public async upsertResponderDuty(input: UpsertResponderDutyInput): Promise<ResponderRecord> {
+    const existing = await this.prisma.responder.findUnique({
+      where: { unitId: input.unitId },
+    });
+
+    if (
+      existing !== null &&
+      (existing.id !== input.responderId || existing.jurisdictionId !== input.jurisdictionId)
+    ) {
+      throw new DomainError({
+        code: 'FORBIDDEN',
+        message: 'Responder does not own the requested unitId',
+      });
+    }
+
     const row = await this.prisma.responder.upsert({
       where: { unitId: input.unitId },
       create: {
@@ -444,7 +466,6 @@ export class CompositeLocationRepository implements LocationRepository {
         status: input.status,
       },
       update: {
-        jurisdictionId: input.jurisdictionId,
         serviceType: input.serviceType,
         ...(input.phoneNumber !== undefined ? { phoneNumber: input.phoneNumber } : {}),
         status: input.status,
