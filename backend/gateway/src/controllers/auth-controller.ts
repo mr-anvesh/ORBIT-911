@@ -32,6 +32,7 @@ export interface AuthController {
   readonly refreshSession: RequestHandler;
   readonly logout: RequestHandler;
   readonly getSession: RequestHandler;
+  readonly getJwks: RequestHandler;
   readonly issueTrackingToken: RequestHandler;
 }
 
@@ -152,6 +153,12 @@ export function createAuthController(
           jurisdictionId: claims.jurisdictionId,
         },
       });
+    },
+
+    async getJwks(req: Request, res: Response): Promise<void> {
+      const jwks = await gatewayService.getJwks(buildGrpcContextFromRequest(req));
+      res.set('Cache-Control', 'public, max-age=300');
+      res.status(200).json(jwks);
     },
 
     async issueTrackingToken(req: Request, res: Response): Promise<void> {

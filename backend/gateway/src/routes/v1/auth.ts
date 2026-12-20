@@ -19,6 +19,7 @@ export interface AuthRoutesDeps {
 export function createAuthRoutes(deps: AuthRoutesDeps): Router {
   const router = Router();
 
+  router.get('/.well-known/jwks.json', deps.controller.getJwks);
   router.post('/admin/login', validateBody(AdminLoginRequestSchema), deps.controller.loginAdmin);
   router.post('/admin/refresh', deps.controller.refreshSession);
   router.post('/admin/logout', deps.controller.logout);

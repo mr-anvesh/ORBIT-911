@@ -46,7 +46,8 @@ export {
 export interface CreateRealtimeGatewayAppOptions {
   readonly config: RealtimeGatewayConfig;
   readonly subscriber: PubSubSubscriber;
-  readonly jwksVerifier?: Pick<JwksVerifier, 'verifyAdminJwt'>;
+  readonly jwksVerifier?: Pick<JwksVerifier, 'verifyAdminJwt'> &
+    Partial<Pick<JwksVerifier, 'verifyTrackingToken'>>;
   readonly resolveResponderUnitId?: (
     claims: AdminJwtClaims,
     requestedUnitId: string | undefined
@@ -118,10 +119,22 @@ export function createRealtimeGatewayApp(
   });
   pubsubBridge.start();
 
+  const jwksVerifier = options.jwksVerifier;
   const authService = new RealtimeAuthService({
     allowedOrigins: options.config.allowedOrigins,
     adminJwtCookieName: options.config.adminJwtCookieName,
-    ...(options.jwksVerifier !== undefined ? { adminJwtVerifier: options.jwksVerifier } : {}),
+    ...(jwksVerifier !== undefined
+      ? {
+          adminJwtVerifier: jwksVerifier,
+          ...(jwksVerifier.verifyTrackingToken !== undefined
+            ? {
+                trackingTokenVerifier: {
+                  verifyTrackingToken: jwksVerifier.verifyTrackingToken.bind(jwksVerifier),
+                },
+              }
+            : {}),
+        }
+      : {}),
     ...(options.config.trackingTokenSecret !== undefined
       ? { trackingTokenSecret: options.config.trackingTokenSecret }
       : {}),

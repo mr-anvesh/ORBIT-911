@@ -1081,4 +1081,42 @@ describe('@orbit/location-service gRPC microservice', () => {
       await unhealthyApp.shutdown();
     }
   });
+
+  it('resolves canonical unitId and serviceType when IngestLocation sends responderId as unitId', async () => {
+    const metadata = makeAuthMetadata(RESPONDER_A, 'responder');
+    await unaryCall(
+      locationClient.setResponderDuty.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: UNIT_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'ambulance',
+        phoneNumber: '+15550001111',
+        status: 'on-duty',
+      },
+      metadata
+    );
+
+    const res = await unaryCall(
+      locationClient.ingestLocation.bind(locationClient),
+      {
+        responderId: RESPONDER_A,
+        unitId: RESPONDER_A,
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: '',
+        lat: 28.6139,
+        lng: 77.209,
+        accuracyMeters: 5,
+        headingDegrees: 90,
+        observedAt: new Date().toISOString(),
+        seq: 999,
+      },
+      metadata
+    );
+    expect(res.accepted).toBe(true);
+    const events = repository.getStreamEvents();
+    const last = events[events.length - 1];
+    expect(last?.unitId).toBe(UNIT_A);
+    expect(last?.serviceType).toBe('ambulance');
+  });
 });

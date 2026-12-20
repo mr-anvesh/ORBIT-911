@@ -232,7 +232,8 @@ function mapAuthSessionResult(
 function extractVapiFields(
   body: VapiWebhookBody,
   rawBody: string,
-  fallbackCorrelationId: string
+  fallbackCorrelationId: string,
+  defaultJurisdictionId?: JurisdictionId
 ): intakeV1.IngestWebhookRequest {
   if ('message' in body) {
     const call = body.message.call;
@@ -240,6 +241,12 @@ function extractVapiFields(
       typeof call?.metadata?.['correlationId'] === 'string'
         ? call.metadata['correlationId']
         : undefined;
+    const parsedMetadataJurisdiction = JurisdictionIdSchema.safeParse(
+      call?.metadata?.['jurisdictionId']
+    );
+    const jurisdictionId = parsedMetadataJurisdiction.success
+      ? parsedMetadataJurisdiction.data
+      : (defaultJurisdictionId ?? '');
     const correlationId = body.correlationId ?? metadataCorrelation ?? fallbackCorrelationId;
     const callId = call?.id ?? '';
     const eventType = body.message.type;
@@ -253,7 +260,7 @@ function extractVapiFields(
       providerCallId: callId,
       correlationId,
       eventType,
-      jurisdictionId: '',
+      jurisdictionId,
       callerPhone: call?.customer?.number ?? '',
       transcript: body.message.artifact?.transcript ?? body.message.transcript ?? '',
       rawPayloadJson: rawBody,
@@ -266,6 +273,12 @@ function extractVapiFields(
     typeof body.call?.metadata?.['correlationId'] === 'string'
       ? body.call.metadata['correlationId']
       : undefined;
+  const parsedMetadataJurisdiction = JurisdictionIdSchema.safeParse(
+    body.call?.metadata?.['jurisdictionId']
+  );
+  const jurisdictionId = parsedMetadataJurisdiction.success
+    ? parsedMetadataJurisdiction.data
+    : (defaultJurisdictionId ?? '');
   const correlationId = body.correlationId ?? metadataCorrelation ?? fallbackCorrelationId;
   const providerEventId = createHash('sha256')
     .update(`${body.type}:${callId}:${rawBody}`)
@@ -277,7 +290,7 @@ function extractVapiFields(
     providerCallId: callId,
     correlationId,
     eventType: body.type,
-    jurisdictionId: '',
+    jurisdictionId,
     callerPhone: body.call?.customer?.number ?? body.customer?.number ?? '',
     transcript: body.artifact?.transcript ?? body.transcript ?? '',
     rawPayloadJson: rawBody,
@@ -457,7 +470,7 @@ export class GatewayService {
     ctx: GrpcCallContext
   ): Promise<intakeV1.IngestWebhookResponse> {
     const intake = requireServiceClient(this.clients.intake, 'IntakeService');
-    const rpcReq = extractVapiFields(body, rawBody, ctx.correlationId);
+    const rpcReq = extractVapiFields(body, rawBody, ctx.correlationId, this.defaultJurisdictionId);
     return intake.ingestWebhook(rpcReq, ctx);
   }
 

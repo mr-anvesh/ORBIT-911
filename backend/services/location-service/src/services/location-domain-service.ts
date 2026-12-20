@@ -132,22 +132,33 @@ export class LocationDomainService {
   }
 
   public async ingestLocation(command: IngestLocationCommand): Promise<IngestLocationOutcome> {
+    let unitId = command.unitId;
     let serviceType = command.serviceType;
     if (serviceType === undefined) {
-      const resolved = await this.repository.resolveResponderServiceType?.(command.unitId);
-      if (resolved === null || resolved === undefined) {
-        throw new DomainError({
-          code: 'VALIDATION_ERROR',
-          message:
-            'Responder serviceType could not be resolved; call SetResponderDuty first or provide serviceType',
-        });
+      const unitMatchesResponderId = (unitId as string) === (command.responderId as string);
+      if (unitMatchesResponderId) {
+        const identity = await this.repository.resolveResponderById?.(command.responderId);
+        if (identity !== null && identity !== undefined) {
+          unitId = identity.unitId;
+          serviceType = identity.serviceType;
+        }
       }
-      serviceType = resolved;
+      if (serviceType === undefined) {
+        const resolved = await this.repository.resolveResponderServiceType?.(unitId);
+        if (resolved === null || resolved === undefined) {
+          throw new DomainError({
+            code: 'VALIDATION_ERROR',
+            message:
+              'Responder serviceType could not be resolved; call SetResponderDuty first or provide serviceType',
+          });
+        }
+        serviceType = resolved;
+      }
     }
 
     const result = await this.repository.ingestLocation({
       responderId: command.responderId,
-      unitId: command.unitId,
+      unitId,
       jurisdictionId: command.jurisdictionId,
       serviceType,
       lat: command.lat,

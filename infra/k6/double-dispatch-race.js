@@ -4,7 +4,8 @@ import { Counter, Trend } from 'k6/metrics';
 
 /**
  * Phase 4 concurrency gate: 2 dispatchers racing to dispatch the same incident/unit.
- * Asserts zero double-dispatch (1 winner, 1 conflict/rejection) and < 1s p95 latency.
+ * Asserts zero double-dispatch (exactly 1 reserved winner; loser either gets 409 or
+ * returns 200 with zero reserved units / no_unit_available) and < 1s p95 latency.
  *
  * Required env:
  *   INCIDENT_ID             Approved incident UUID ready for dispatch
@@ -111,8 +112,23 @@ export default function () {
   for (const res of responses) {
     dispatchLatencyMs.add(res.timings.duration);
     if (res.status >= 200 && res.status < 300) {
-      winners += 1;
-      dispatchWinners.add(1);
+      let body = null;
+      try {
+        body = JSON.parse(res.body || 'null');
+      } catch {
+        body = null;
+      }
+      const coverage = Array.isArray(body?.coverage) ? body.coverage : [];
+      const reservedCount = coverage.filter((c) => c && c.status === 'reserved').length;
+      if (reservedCount === 1) {
+        winners += 1;
+        dispatchWinners.add(1);
+      } else if (reservedCount === 0) {
+        conflicts += 1;
+        dispatchConflicts.add(1);
+      } else {
+        dispatchUnexpected.add(1);
+      }
     } else if (res.status === 409) {
       conflicts += 1;
       dispatchConflicts.add(1);
@@ -122,7 +138,7 @@ export default function () {
   }
 
   check(responses, {
-    'exactly one dispatch succeeded': () => winners === 1,
-    'exactly one dispatch conflicted (409)': () => conflicts === 1,
+    'exactly one dispatch reserved a unit': () => winners === 1,
+    'exactly one dispatch conflicted or saw no unit available': () => conflicts === 1,
   });
 }

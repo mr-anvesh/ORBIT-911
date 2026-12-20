@@ -992,4 +992,28 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
     expect(cookieRes.status).toBe(200);
     assertRedactedSnapshot(cookieRes.body);
   });
+
+  it('serves GET /v1/auth/.well-known/jwks.json publicly and forwards Vapi metadata jurisdictionId', async () => {
+    const jwksRes = await request(gatewayApp).get('/v1/auth/.well-known/jwks.json');
+    expect(jwksRes.status).toBe(200);
+    expect(Array.isArray(jwksRes.body.keys)).toBe(true);
+    expect(jwksRes.body.keys.length).toBeGreaterThan(0);
+
+    const vapiRes = await request(gatewayApp)
+      .post('/v1/intake/webhooks/vapi')
+      .set('x-vapi-secret', VAPI_SECRET)
+      .send({
+        correlationId: 'corr-vapi-meta-jurisdiction-1',
+        message: {
+          type: 'end-of-call-report',
+          call: {
+            id: 'call-meta-jurisdiction-1',
+            customer: { number: '+15550199123' },
+            metadata: { jurisdictionId: JURISDICTION_ID },
+          },
+          artifact: { transcript: 'Caller reports fire near main plaza.' },
+        },
+      });
+    expect(vapiRes.status).toBe(202);
+  });
 });

@@ -856,4 +856,37 @@ describe('@orbit/realtime-gateway', () => {
     const closed = await client.waitForClose();
     expect(closed.code).toBe(1009);
   });
+
+  it('verifies RS256 tracking capability tokens via JWKS and enforces incidentId match', async () => {
+    const rsTrackingToken = await new SignJWT({
+      incidentId: INCIDENT_1,
+      jurisdictionId: JURISDICTION_A,
+      scope: 'tracking',
+    })
+      .setProtectedHeader({ alg: 'RS256', kid: 'test-rsa-1' })
+      .setSubject(`tracking:${INCIDENT_1}`)
+      .setIssuer(DEFAULT_JWT_ISSUER)
+      .setAudience(DEFAULT_JWT_AUDIENCE)
+      .setIssuedAt()
+      .setExpirationTime('1h')
+      .sign(privateKey);
+
+    const okClient = await openRawWs({
+      port,
+      path: `/ws/track/${INCIDENT_1}?token=${encodeURIComponent(rsTrackingToken)}`,
+    });
+    expect(isUpgradeFailure(okClient)).toBe(false);
+    if (!isUpgradeFailure(okClient)) {
+      openClients.push(okClient);
+    }
+
+    const wrongIncident = await openRawWs({
+      port,
+      path: `/ws/track/${INCIDENT_2}?token=${encodeURIComponent(rsTrackingToken)}`,
+    });
+    expect(isUpgradeFailure(wrongIncident)).toBe(true);
+    if (isUpgradeFailure(wrongIncident)) {
+      expect(wrongIncident.statusCode).toBe(403);
+    }
+  });
 });

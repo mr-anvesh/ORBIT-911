@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { errors as joseErrors, jwtVerify } from 'jose';
+import { decodeProtectedHeader, errors as joseErrors, jwtVerify } from 'jose';
 import { DEFAULT_ADMIN_JWT_COOKIE_NAME, type JwksVerifier } from '@orbit/auth-middleware';
 import {
   IncidentIdSchema,
@@ -55,6 +55,7 @@ export type RealtimeAuthResult =
 export interface RealtimeAuthServiceOptions {
   readonly allowedOrigins: readonly string[];
   readonly adminJwtVerifier?: Pick<JwksVerifier, 'verifyAdminJwt'>;
+  readonly trackingTokenVerifier?: Pick<JwksVerifier, 'verifyTrackingToken'>;
   readonly adminJwtCookieName?: string;
   readonly trackingTokenSecret?: string;
   readonly trackingTokenIssuer?: string;
@@ -107,6 +108,7 @@ function extractCookieToken(req: IncomingMessage, cookieName: string): string | 
 export class RealtimeAuthService {
   private readonly allowedOriginSet: ReadonlySet<string>;
   private readonly adminJwtVerifier: Pick<JwksVerifier, 'verifyAdminJwt'> | undefined;
+  private readonly trackingTokenVerifier: Pick<JwksVerifier, 'verifyTrackingToken'> | undefined;
   private readonly adminJwtCookieName: string;
   private readonly trackingSecretBytes: Uint8Array | undefined;
   private readonly trackingTokenIssuer: string | undefined;
@@ -133,6 +135,7 @@ export class RealtimeAuthService {
 
     this.allowedOriginSet = normalizedOrigins;
     this.adminJwtVerifier = options.adminJwtVerifier;
+    this.trackingTokenVerifier = options.trackingTokenVerifier;
     this.adminJwtCookieName = options.adminJwtCookieName ?? DEFAULT_ADMIN_JWT_COOKIE_NAME;
     this.trackingSecretBytes =
       options.trackingTokenSecret !== undefined && options.trackingTokenSecret.length > 0
@@ -311,15 +314,6 @@ export class RealtimeAuthService {
       };
     }
 
-    if (this.trackingSecretBytes === undefined) {
-      return {
-        ok: false,
-        statusCode: 401,
-        code: 'UNAUTHORIZED',
-        message: 'Tracking token verification is not configured',
-      };
-    }
-
     const token =
       searchParams.get('token')?.trim() ?? searchParams.get('trackingToken')?.trim() ?? '';
     if (token.length === 0) {
@@ -331,40 +325,92 @@ export class RealtimeAuthService {
       };
     }
 
-    let payload: unknown;
+    let tokenAlg: string | undefined;
     try {
-      const result = await jwtVerify(token, this.trackingSecretBytes, {
-        algorithms: ['HS256'],
-        ...(this.trackingTokenIssuer !== undefined ? { issuer: this.trackingTokenIssuer } : {}),
-        ...(this.trackingTokenAudience !== undefined
-          ? { audience: this.trackingTokenAudience }
-          : {}),
-      });
-      payload = result.payload;
-    } catch (error) {
-      const message =
-        error instanceof joseErrors.JWTExpired
-          ? 'Tracking token has expired'
-          : 'Invalid tracking token';
+      tokenAlg = decodeProtectedHeader(token).alg;
+    } catch {
       return {
         ok: false,
         statusCode: 401,
         code: 'UNAUTHORIZED',
-        message,
+        message: 'Invalid tracking token',
       };
     }
 
-    const parsedClaims = TrackingTokenClaimsSchema.safeParse(payload);
-    if (!parsedClaims.success) {
-      return {
-        ok: false,
-        statusCode: 401,
-        code: 'UNAUTHORIZED',
-        message: 'Invalid tracking token claims',
-      };
+    let claims: TrackingTokenClaims;
+    if (tokenAlg === 'RS256') {
+      if (this.trackingTokenVerifier === undefined) {
+        return {
+          ok: false,
+          statusCode: 401,
+          code: 'UNAUTHORIZED',
+          message: 'Tracking token JWKS verification is not configured',
+        };
+      }
+      try {
+        claims = await this.trackingTokenVerifier.verifyTrackingToken(token);
+      } catch (error) {
+        if (isDomainError(error)) {
+          return {
+            ok: false,
+            statusCode: error.httpStatus === 403 ? 403 : 401,
+            code: error.httpStatus === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED',
+            message: error.message,
+          };
+        }
+        return {
+          ok: false,
+          statusCode: 401,
+          code: 'UNAUTHORIZED',
+          message: 'Invalid tracking token',
+        };
+      }
+    } else {
+      if (this.trackingSecretBytes === undefined) {
+        return {
+          ok: false,
+          statusCode: 401,
+          code: 'UNAUTHORIZED',
+          message: 'Tracking token verification is not configured',
+        };
+      }
+
+      let payload: unknown;
+      try {
+        const result = await jwtVerify(token, this.trackingSecretBytes, {
+          algorithms: ['HS256'],
+          ...(this.trackingTokenIssuer !== undefined ? { issuer: this.trackingTokenIssuer } : {}),
+          ...(this.trackingTokenAudience !== undefined
+            ? { audience: this.trackingTokenAudience }
+            : {}),
+        });
+        payload = result.payload;
+      } catch (error) {
+        const message =
+          error instanceof joseErrors.JWTExpired
+            ? 'Tracking token has expired'
+            : 'Invalid tracking token';
+        return {
+          ok: false,
+          statusCode: 401,
+          code: 'UNAUTHORIZED',
+          message,
+        };
+      }
+
+      const parsedClaims = TrackingTokenClaimsSchema.safeParse(payload);
+      if (!parsedClaims.success) {
+        return {
+          ok: false,
+          statusCode: 401,
+          code: 'UNAUTHORIZED',
+          message: 'Invalid tracking token claims',
+        };
+      }
+      claims = parsedClaims.data;
     }
 
-    if (parsedClaims.data.incidentId !== parsedIncidentId.data) {
+    if (claims.incidentId !== parsedIncidentId.data) {
       return {
         ok: false,
         statusCode: 403,
@@ -377,10 +423,10 @@ export class RealtimeAuthService {
       ok: true,
       session: {
         kind: 'tracking',
-        room: trackingRoom(parsedClaims.data.incidentId),
-        claims: parsedClaims.data,
-        incidentId: parsedClaims.data.incidentId,
-        subjectId: parsedClaims.data.sub,
+        room: trackingRoom(claims.incidentId),
+        claims,
+        incidentId: claims.incidentId,
+        subjectId: claims.sub,
       },
     };
   }

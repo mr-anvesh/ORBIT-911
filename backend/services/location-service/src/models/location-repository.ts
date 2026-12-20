@@ -149,9 +149,15 @@ export interface CachedEtaEntry {
   readonly approximate: boolean;
 }
 
+export interface ResponderIdentity {
+  readonly unitId: UnitId;
+  readonly serviceType: ServiceType;
+}
+
 export interface LocationRepository {
   upsertResponderDuty(input: UpsertResponderDutyInput): Promise<ResponderRecord>;
   resolveResponderServiceType?(unitId: UnitId): Promise<ServiceType | null>;
+  resolveResponderById?(responderId: ResponderId): Promise<ResponderIdentity | null>;
   ingestLocation(input: IngestLocationInput): Promise<IngestLocationStorageResult>;
   findNearestFreeCandidates(query: FindCandidatesQuery): Promise<FindCandidatesResult>;
   getCachedEta(incidentId: IncidentId, unitId: UnitId): Promise<CachedEtaEntry | null>;
@@ -238,6 +244,14 @@ export class InMemoryLocationRepository implements LocationRepository {
       return null;
     }
     return this.respondersById.get(responderId)?.serviceType ?? null;
+  }
+
+  public async resolveResponderById(responderId: ResponderId): Promise<ResponderIdentity | null> {
+    const record = this.respondersById.get(responderId);
+    if (record === undefined) {
+      return null;
+    }
+    return { unitId: record.unitId, serviceType: record.serviceType };
   }
 
   public async ingestLocation(input: IngestLocationInput): Promise<IngestLocationStorageResult> {
@@ -409,6 +423,7 @@ export class CompositeLocationRepository implements LocationRepository {
   private readonly logger: Logger | undefined;
   private readonly unitStateTtlSeconds: number;
   private readonly serviceTypeByUnitId = new Map<UnitId, ServiceType>();
+  private readonly identityByResponderId = new Map<ResponderId, ResponderIdentity>();
 
   public constructor(options: CompositeLocationRepositoryOptions) {
     this.redis = options.redis;
@@ -438,6 +453,10 @@ export class CompositeLocationRepository implements LocationRepository {
 
     const record = mapResponderRow(row);
     this.cacheServiceType(record.unitId, record.serviceType);
+    this.cacheResponderIdentity(record.responderId, {
+      unitId: record.unitId,
+      serviceType: record.serviceType,
+    });
 
     if (this.redis !== null) {
       try {
@@ -474,6 +493,34 @@ export class CompositeLocationRepository implements LocationRepository {
       this.serviceTypeByUnitId.clear();
     }
     this.serviceTypeByUnitId.set(unitId, serviceType);
+  }
+
+  private cacheResponderIdentity(responderId: ResponderId, identity: ResponderIdentity): void {
+    if (this.identityByResponderId.size >= 10_000 && !this.identityByResponderId.has(responderId)) {
+      this.identityByResponderId.clear();
+    }
+    this.identityByResponderId.set(responderId, identity);
+  }
+
+  public async resolveResponderById(responderId: ResponderId): Promise<ResponderIdentity | null> {
+    const cached = this.identityByResponderId.get(responderId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const row = await this.prisma.responder.findUnique({
+      where: { id: responderId },
+      select: { unitId: true, serviceType: true },
+    });
+    if (row === null) {
+      return null;
+    }
+    const identity: ResponderIdentity = {
+      unitId: parseUnitId(row.unitId),
+      serviceType: ServiceTypeSchema.parse(row.serviceType),
+    };
+    this.cacheResponderIdentity(responderId, identity);
+    this.cacheServiceType(identity.unitId, identity.serviceType);
+    return identity;
   }
 
   public async resolveResponderServiceType(unitId: UnitId): Promise<ServiceType | null> {
