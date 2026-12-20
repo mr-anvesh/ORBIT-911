@@ -363,6 +363,7 @@ services:
         SERVICE_PATH: backend/workers/escalation-worker
     environment:
       <<: [*backend_db_env, *backend_sqs_env]
+      NOTIFICATION_QUEUE_URL: ${DOCKER_SQS_BASE_QUEUE_URL:-http://elasticmq:9324/000000000000}/notification-send
       SCAN_INTERVAL_MS: ${ESCALATION_SCAN_INTERVAL_MS:-5000}
       BATCH_SIZE: ${ESCALATION_BATCH_SIZE:-50}
       MAX_ASSIGNMENT_ATTEMPTS: ${MAX_ASSIGNMENT_ATTEMPTS:-3}

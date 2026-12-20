@@ -141,6 +141,7 @@ export const NOTIFICATION_EVENT_TYPES = [
   'incident.resolved',
   'dispatch.attempt_requested',
   'dispatch.acknowledged',
+  'dispatch.escalation_requested',
 ] as const;
 
 export type NotificationEventType = (typeof NOTIFICATION_EVENT_TYPES)[number];

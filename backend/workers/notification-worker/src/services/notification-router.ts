@@ -567,6 +567,45 @@ export function mapNotificationEvent(
         ],
       };
     }
+
+    case 'dispatch.escalation_requested': {
+      const severity: NotificationSeverity = event.payload.supervisorAttentionRequired
+        ? 'critical'
+        : 'high';
+      const subject = `[ORBIT][${severity.toUpperCase()}] Escalation for incident ${event.payload.incidentId} (${event.payload.serviceType})`;
+      const body = [
+        `Dispatch attempt ${event.payload.attemptId} on assignment ${event.payload.assignmentId} (unit ${event.payload.unitId}) requires escalation.`,
+        `Reason: ${event.payload.reason}`,
+        `Attempt count: ${event.payload.attemptCount}`,
+        `Assignment released: ${event.payload.assignmentReleased ? 'yes' : 'no'}`,
+        `Supervisor attention required: ${event.payload.supervisorAttentionRequired ? 'yes' : 'no'}`,
+      ].join('\n');
+
+      return {
+        realtimeTargets: event.payload.assignmentReleased
+          ? [
+              {
+                channel: realtimeUnitChannel(event.payload.unitId),
+                event: WsServerEventSchema.parse({
+                  type: 'assignment.delta',
+                  unitId: event.payload.unitId,
+                  assignmentId: event.payload.assignmentId,
+                  incidentId: event.payload.incidentId,
+                  status: 'cancelled',
+                  seq,
+                  timestamp: event.payload.escalatedAt,
+                }),
+              },
+            ]
+          : [],
+        notifications: [
+          createNotificationMessage(event, { channel: 'sns', severity, subject, body }),
+          ...(event.payload.supervisorAttentionRequired
+            ? [createNotificationMessage(event, { channel: 'ses', severity, subject, body })]
+            : []),
+        ],
+      };
+    }
   }
 }
 
