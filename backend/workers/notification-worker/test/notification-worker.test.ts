@@ -603,15 +603,25 @@ describe('NotificationRouter', () => {
         keys.set(key, value);
         return Promise.resolve('OK');
       },
+      eval: (_script, _numKeys, key, expectedToken) => {
+        if (key !== undefined && keys.get(key) === expectedToken) {
+          return Promise.resolve(keys.delete(key) ? 1 : 0);
+        }
+        return Promise.resolve(0);
+      },
       del: (key) => Promise.resolve(keys.delete(key) ? 1 : 0),
     };
 
     const store = new RedisNotificationDedupStore({ client: redisStub, ttlSeconds: 60 });
     const eventId = makeUuid(301);
-    expect(await store.tryAcquire(eventId)).toBe(true);
-    expect(await store.tryAcquire(eventId)).toBe(false);
-    await store.release(eventId);
-    expect(await store.tryAcquire(eventId)).toBe(true);
+    expect(await store.tryAcquire(eventId, 'tok-a')).toBe(true);
+    expect(await store.tryAcquire(eventId, 'tok-b')).toBe(false);
+    // Wrong token must NOT delete the owner's key.
+    await store.release(eventId, 'tok-b');
+    expect(await store.tryAcquire(eventId, 'tok-c')).toBe(false);
+    // Matching token safely releases the key.
+    await store.release(eventId, 'tok-a');
+    expect(await store.tryAcquire(eventId, 'tok-c')).toBe(true);
   });
 
   it('degrades gracefully when SNS circuit breaker opens without dropping realtime fan-out or SES', async () => {

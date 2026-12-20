@@ -124,8 +124,8 @@ export interface RedisDedupClient {
     ttlSeconds: number,
     setMode: 'NX'
   ): Promise<'OK' | null>;
-  del(key: string): Promise<number>;
-  eval?(script: string, numberOfKeys: number, ...args: string[]): Promise<unknown>;
+  eval(script: string, numberOfKeys: number, ...args: string[]): Promise<unknown>;
+  del?(key: string): Promise<number>;
 }
 
 export interface RedisNotificationDedupStoreOptions {
@@ -162,11 +162,13 @@ export class RedisNotificationDedupStore implements NotificationDedupStore {
 
   public async release(eventId: string, token?: string): Promise<void> {
     const key = this.keyFor(eventId);
-    if (token !== undefined && this.client.eval !== undefined) {
+    if (token !== undefined) {
       await this.client.eval(RELEASE_IF_OWNER_LUA, 1, key, token);
       return;
     }
-    await this.client.del(key);
+    if (this.client.del !== undefined) {
+      await this.client.del(key);
+    }
   }
 
   private keyFor(eventId: string): string {
