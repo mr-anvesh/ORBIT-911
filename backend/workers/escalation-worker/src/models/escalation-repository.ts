@@ -11,7 +11,8 @@ import {
 } from '@orbit/db';
 import type { EscalationReason, EscalationTargetAttemptStatus } from '../utils/escalation-event.js';
 
-export const SCANNABLE_ATTEMPT_STATUSES = ['pending', 'calling', 'ringing', 'unknown'] as const;
+export const TIMED_OUT_ATTEMPT_STATUSES = ['pending', 'calling', 'ringing', 'unknown'] as const;
+export const SCANNABLE_ATTEMPT_STATUSES = [...TIMED_OUT_ATTEMPT_STATUSES, 'failed'] as const;
 export type ScannableAttemptStatus = (typeof SCANNABLE_ATTEMPT_STATUSES)[number];
 
 export const INACTIVE_ASSIGNMENT_STATUSES = [
@@ -115,6 +116,10 @@ export const ATTEMPT_STATUS_SELECT = {
   },
 } as const;
 
+export const ASSIGNMENT_RESPONDER_SELECT = {
+  responderId: true,
+} as const;
+
 export type EscalationPrismaAttemptRow = Prisma.DispatchAttemptGetPayload<{
   include: typeof EXPIRED_ATTEMPT_INCLUDE;
 }>;
@@ -127,6 +132,10 @@ export interface EscalationPrismaAttemptStatusRow {
   };
 }
 
+export interface EscalationPrismaAssignmentResponderRow {
+  readonly responderId: string;
+}
+
 export interface EscalationPrismaTx extends OutboxTransactionClient {
   readonly dispatchAttempt: {
     updateMany(args: Prisma.DispatchAttemptUpdateManyArgs): Promise<Prisma.BatchPayload>;
@@ -136,7 +145,14 @@ export interface EscalationPrismaTx extends OutboxTransactionClient {
     }): Promise<EscalationPrismaAttemptStatusRow | null>;
   };
   readonly dispatchAssignment: {
+    findUnique(args: {
+      where: { id: string };
+      select: typeof ASSIGNMENT_RESPONDER_SELECT;
+    }): Promise<EscalationPrismaAssignmentResponderRow | null>;
     updateMany(args: Prisma.DispatchAssignmentUpdateManyArgs): Promise<Prisma.BatchPayload>;
+  };
+  readonly responder: {
+    updateMany(args: Prisma.ResponderUpdateManyArgs): Promise<Prisma.BatchPayload>;
   };
   readonly auditLog: {
     create(args: Prisma.AuditLogCreateArgs): Promise<AuditLog>;
@@ -199,12 +215,28 @@ export class PrismaEscalationRepository implements EscalationRepository {
   ): Promise<readonly ExpiredDispatchAttempt[]> {
     const rows = await this.prisma.dispatchAttempt.findMany({
       where: {
-        status: { in: [...SCANNABLE_ATTEMPT_STATUSES] },
-        deadlineAt: { lte: now },
         assignment: {
           releasedAt: null,
           status: { notIn: [...INACTIVE_ASSIGNMENT_STATUSES] },
         },
+        OR: [
+          {
+            status: { in: [...TIMED_OUT_ATTEMPT_STATUSES] },
+            deadlineAt: { lte: now },
+          },
+          {
+            // Only escalate a 'failed' attempt when no other in-flight attempt remains
+            // active on the same assignment so historical failures do not cancel retries.
+            status: 'failed',
+            assignment: {
+              attempts: {
+                none: {
+                  status: { in: [...TIMED_OUT_ATTEMPT_STATUSES] },
+                },
+              },
+            },
+          },
+        ],
       },
       orderBy: { deadlineAt: 'asc' },
       take: limit,
@@ -258,7 +290,7 @@ export class PrismaEscalationRepository implements EscalationRepository {
             },
             data: {
               status: input.nextAttemptStatus,
-              errorMessage: input.errorMessage ?? input.escalationReason,
+              ...(input.errorMessage !== undefined ? { errorMessage: input.errorMessage } : {}),
               updatedAt: now,
             },
           });
@@ -272,6 +304,15 @@ export class PrismaEscalationRepository implements EscalationRepository {
           }
 
           if (input.releaseAssignment) {
+            const assignmentRecord = await tx.dispatchAssignment.findUnique({
+              where: { id: input.assignmentId },
+              select: ASSIGNMENT_RESPONDER_SELECT,
+            });
+
+            if (assignmentRecord === null) {
+              throw new EscalationSkippedError('assignment_inactive');
+            }
+
             const assignmentUpdate = await tx.dispatchAssignment.updateMany({
               where: {
                 id: input.assignmentId,
@@ -279,6 +320,7 @@ export class PrismaEscalationRepository implements EscalationRepository {
                 status: { notIn: [...INACTIVE_ASSIGNMENT_STATUSES] },
               },
               data: {
+                status: 'cancelled',
                 releasedAt: now,
                 updatedAt: now,
               },
@@ -287,6 +329,23 @@ export class PrismaEscalationRepository implements EscalationRepository {
             if (assignmentUpdate.count === 0) {
               throw new EscalationSkippedError('assignment_inactive');
             }
+
+            // Atomically restore responder to 'on-duty' iff no other active assignment exists.
+            await tx.responder.updateMany({
+              where: {
+                id: assignmentRecord.responderId,
+                status: 'dispatched',
+                assignments: {
+                  none: {
+                    releasedAt: null,
+                  },
+                },
+              },
+              data: {
+                status: 'on-duty',
+                updatedAt: now,
+              },
+            });
           }
 
           const metadata: Prisma.InputJsonObject = {
@@ -367,14 +426,29 @@ export interface InMemoryAuditLogRecord {
   readonly createdAt: Date;
 }
 
+export interface InMemoryResponderRecord {
+  readonly id: string;
+  status: string;
+  updatedAt: Date;
+}
+
 /**
  * Deterministic in-memory escalation repository for unit and worker-loop tests.
  */
 export class InMemoryEscalationRepository implements EscalationRepository {
+  private readonly responders = new Map<string, InMemoryResponderRecord>();
   private readonly assignments = new Map<string, InMemoryAssignmentRecord>();
   private readonly attempts = new Map<string, InMemoryAttemptRecord>();
   private readonly auditLogs: InMemoryAuditLogRecord[] = [];
   private readonly outboxEvents: OutboxEvent[] = [];
+
+  public seedResponder(responder: InMemoryResponderRecord): void {
+    this.responders.set(responder.id, { ...responder });
+  }
+
+  public getResponder(responderId: string): InMemoryResponderRecord | undefined {
+    return this.responders.get(responderId);
+  }
 
   public seedAssignment(assignment: InMemoryAssignmentRecord): void {
     this.assignments.set(assignment.id, { ...assignment });
@@ -405,8 +479,14 @@ export class InMemoryEscalationRepository implements EscalationRepository {
     limit: number
   ): Promise<readonly ExpiredDispatchAttempt[]> {
     const attemptCounts = new Map<string, number>();
+    const assignmentsWithActiveAttempt = new Set<string>();
+    const timedOutStatusSet: ReadonlySet<string> = new Set(TIMED_OUT_ATTEMPT_STATUSES);
+
     for (const attempt of this.attempts.values()) {
       attemptCounts.set(attempt.assignmentId, (attemptCounts.get(attempt.assignmentId) ?? 0) + 1);
+      if (timedOutStatusSet.has(attempt.status)) {
+        assignmentsWithActiveAttempt.add(attempt.assignmentId);
+      }
     }
 
     const candidates: ExpiredDispatchAttempt[] = [];
@@ -414,7 +494,11 @@ export class InMemoryEscalationRepository implements EscalationRepository {
       if (!isScannableAttemptStatus(attempt.status)) {
         continue;
       }
-      if (attempt.deadlineAt.getTime() > now.getTime()) {
+      if (attempt.status === 'failed') {
+        if (assignmentsWithActiveAttempt.has(attempt.assignmentId)) {
+          continue;
+        }
+      } else if (attempt.deadlineAt.getTime() > now.getTime()) {
         continue;
       }
       const assignment = this.assignments.get(attempt.assignmentId);
@@ -471,12 +555,31 @@ export class InMemoryEscalationRepository implements EscalationRepository {
 
     const now = input.now ?? new Date();
     attempt.status = input.nextAttemptStatus;
-    attempt.errorMessage = input.errorMessage ?? input.escalationReason;
+    if (input.errorMessage !== undefined) {
+      attempt.errorMessage = input.errorMessage;
+    }
     attempt.updatedAt = now;
 
     if (input.releaseAssignment) {
+      assignment.status = 'cancelled';
       assignment.releasedAt = now;
       assignment.updatedAt = now;
+
+      let hasOtherActiveAssignment = false;
+      for (const other of this.assignments.values()) {
+        if (other.responderId === assignment.responderId && other.releasedAt === null) {
+          hasOtherActiveAssignment = true;
+          break;
+        }
+      }
+
+      if (!hasOtherActiveAssignment) {
+        const responder = this.responders.get(assignment.responderId);
+        if (responder !== undefined && responder.status === 'dispatched') {
+          responder.status = 'on-duty';
+          responder.updatedAt = now;
+        }
+      }
     }
 
     const auditLogId = randomUUID();

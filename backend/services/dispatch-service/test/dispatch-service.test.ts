@@ -937,6 +937,9 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
   it('PrismaDispatchRepository translates partial unique index P2002 to unit_conflict and writes outbox atomically', async () => {
     const outboxRows: unknown[] = [];
     let simulateActiveIndexConflict = false;
+    let simulateServiceIndexConflict = false;
+    let simulateExistingActiveService = false;
+    let responderStatus: 'on-duty' | 'dispatched' | 'off-duty' = 'on-duty';
     const assignmentId = parseAssignmentId('66666666-6666-4666-8666-666666666666');
 
     const prismaStub: DispatchPrismaClient = {
@@ -974,7 +977,7 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
                 unit_id: UNIT_1_ID,
                 service_type: 'police',
                 phone_number: PHONE_1,
-                status: 'on-duty',
+                status: responderStatus,
               },
             ] as never;
           },
@@ -986,6 +989,15 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
           },
           dispatchAssignment: {
             create: async () => {
+              if (simulateServiceIndexConflict) {
+                throw Object.assign(
+                  new Error('Unique constraint failed on idx_active_incident_service'),
+                  {
+                    code: 'P2002',
+                    meta: { target: ['incident_id', 'service_type'] },
+                  }
+                );
+              }
               if (simulateActiveIndexConflict) {
                 throw Object.assign(
                   new Error('Unique constraint failed on idx_active_assignment'),
@@ -1037,6 +1049,20 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
                 },
               };
             },
+            findFirst: async () =>
+              simulateExistingActiveService
+                ? ({
+                    id: assignmentId,
+                    incidentId: INCIDENT_A_ID,
+                    responderId: RESPONDER_2_ID,
+                    serviceType: 'police',
+                    status: 'reserved',
+                    notes: null,
+                    releasedAt: null,
+                    createdAt: fixedNow,
+                    updatedAt: fixedNow,
+                  } as never)
+                : null,
             findUnique: async () => null,
             update: async () => ({}) as never,
           },
@@ -1101,8 +1127,132 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
     expect(reserved.status).toBe('reserved');
     expect(outboxRows).toHaveLength(1);
 
+    // Non-on-duty responder under FOR UPDATE lock is rejected as unit_conflict
+    responderStatus = 'dispatched';
+    expect(await prismaRepo.reserveUnitAndCreateAttemptAtomic(input)).toEqual({
+      status: 'unit_conflict',
+    });
+    responderStatus = 'off-duty';
+    expect(await prismaRepo.reserveUnitAndCreateAttemptAtomic(input)).toEqual({
+      status: 'unit_conflict',
+    });
+    responderStatus = 'on-duty';
+
+    // Existing active assignment for (incident_id, service_type) returns service_already_assigned
+    simulateExistingActiveService = true;
+    expect(await prismaRepo.reserveUnitAndCreateAttemptAtomic(input)).toEqual({
+      status: 'service_already_assigned',
+    });
+    simulateExistingActiveService = false;
+
+    // P2002 on idx_active_incident_service returns service_already_assigned
+    simulateServiceIndexConflict = true;
+    expect(await prismaRepo.reserveUnitAndCreateAttemptAtomic(input)).toEqual({
+      status: 'service_already_assigned',
+    });
+    simulateServiceIndexConflict = false;
+
+    // P2002 on idx_active_assignment returns unit_conflict
     simulateActiveIndexConflict = true;
     const conflicted = await prismaRepo.reserveUnitAndCreateAttemptAtomic(input);
     expect(conflicted).toEqual({ status: 'unit_conflict' });
+  });
+
+  it('prevents double-dispatching multiple units on concurrent requests for the same incident and service', async () => {
+    const ctx = await withIsolatedApp();
+    try {
+      seedStandardScenario(ctx.repo);
+      ctx.finder.setCandidates([
+        makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1, 'police', 200),
+        makeCandidate(RESPONDER_2_ID, UNIT_2_ID, PHONE_2, 'police', 400),
+      ]);
+
+      const operatorMetadata = makeAuthMetadata();
+      const settled = await Promise.allSettled([
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_A_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'same-incident-race-a-001',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          operatorMetadata
+        ),
+        unaryCall(
+          ctx.client.triggerDispatch.bind(ctx.client),
+          {
+            incidentId: INCIDENT_A_ID,
+            services: ['police'],
+            expectedIncidentVersion: 1,
+            idempotencyKey: 'same-incident-race-b-001',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          operatorMetadata
+        ),
+      ]);
+
+      const fulfilled = settled.filter((r) => r.status === 'fulfilled');
+      const rejected = settled.filter((r) => r.status === 'rejected');
+
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(fulfilled[0]?.value.coverage).toEqual([
+        { serviceType: 'police', status: 'reserved', assignedUnitId: UNIT_1_ID },
+      ]);
+      expect(rejected[0]?.reason).toMatchObject({
+        code: GrpcStatus.ALREADY_EXISTS,
+      });
+
+      const assignments = ctx.repo.listAssignments();
+      expect(assignments).toHaveLength(1);
+      expect(assignments[0]?.unitId).toBe(UNIT_1_ID);
+
+      // UNIT_2 must not have been reserved or given an active assignment
+      const unit2Active = await ctx.repo.getActiveAssignment({ unitId: UNIT_2_ID });
+      expect(unit2Active).toBeNull();
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('rejects non-on-duty responder in InMemoryDispatchRepository as unit_conflict and falls back to next candidate', async () => {
+    const ctx = await withIsolatedApp();
+    try {
+      seedStandardScenario(ctx.repo);
+      ctx.repo.seedResponder({
+        id: RESPONDER_1_ID,
+        jurisdictionId: JURISDICTION_ID,
+        unitId: UNIT_1_ID,
+        serviceType: 'police',
+        phoneNumber: PHONE_1,
+        status: 'off-duty',
+      });
+      ctx.finder.setCandidates([
+        makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1, 'police', 100),
+        makeCandidate(RESPONDER_2_ID, UNIT_2_ID, PHONE_2, 'police', 500),
+      ]);
+
+      const response = await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_A_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'skip-off-duty-unit-001',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        makeAuthMetadata()
+      );
+
+      expect(response.coverage).toEqual([
+        { serviceType: 'police', status: 'reserved', assignedUnitId: UNIT_2_ID },
+      ]);
+      expect(ctx.repo.listAssignments()).toHaveLength(1);
+      expect(ctx.repo.listAssignments()[0]?.unitId).toBe(UNIT_2_ID);
+    } finally {
+      await ctx.close();
+    }
   });
 });

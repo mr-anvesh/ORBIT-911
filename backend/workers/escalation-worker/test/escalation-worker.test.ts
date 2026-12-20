@@ -1,8 +1,11 @@
+import { Writable } from 'node:stream';
+import type { DeleteMessageCommand, ReceiveMessageCommand } from '@aws-sdk/client-sqs';
 import { describe, expect, it, vi } from 'vitest';
 import { getTargetQueueForEvent, SQS_QUEUE_NAMES } from '@orbit/contracts';
-import type { SqsBatchSender } from '@orbit/messaging';
+import type { SqsBatchSender, SqsConsumerClient } from '@orbit/messaging';
 import { createLogger } from '@orbit/observability';
 import {
+  createEscalationConsumer,
   DispatchEscalationRequestedEventV1Schema,
   ESCALATION_AUDIT_ACTION,
   ESCALATION_EVENT_TYPE,
@@ -563,7 +566,10 @@ describe('@orbit/escalation-worker', () => {
 
   it('PrismaEscalationRepository performs conditional atomic escalation with audit log and outbox event', async () => {
     let attemptStatus = 'ringing';
+    let assignmentStatus = 'calling';
     let releasedAt: Date | null = null;
+    let responderStatus = 'dispatched';
+    let hasOtherActiveAssignment = false;
     const auditLogs: Array<{ id: string; action: string; entityId: string }> = [];
     const outboxEvents: Array<{ id: string; eventType: string }> = [];
 
@@ -584,7 +590,7 @@ describe('@orbit/escalation-worker', () => {
         incidentId: INCIDENT_ID,
         responderId: RESPONDER_ID,
         serviceType: 'police',
-        status: 'calling',
+        status: assignmentStatus,
         notes: null,
         releasedAt,
         createdAt: PAST_DEADLINE,
@@ -619,16 +625,38 @@ describe('@orbit/escalation-worker', () => {
             },
             findUnique: async () => ({
               status: attemptStatus,
-              assignment: { status: 'calling', releasedAt },
+              assignment: { status: assignmentStatus, releasedAt },
             }),
           },
           dispatchAssignment: {
+            findUnique: async () => ({ responderId: RESPONDER_ID }),
             updateMany: async (args) => {
               if (releasedAt !== null) {
                 return { count: 0 };
               }
+              if (typeof args.data.status === 'string') {
+                assignmentStatus = args.data.status;
+              }
               releasedAt = args.data.releasedAt instanceof Date ? args.data.releasedAt : NOW;
               return { count: 1 };
+            },
+          },
+          responder: {
+            updateMany: async (args) => {
+              const where = args.where as {
+                id?: string;
+                status?: string;
+                assignments?: { none?: { releasedAt?: null } };
+              };
+              if (
+                where.id === RESPONDER_ID &&
+                where.status === responderStatus &&
+                !hasOtherActiveAssignment
+              ) {
+                responderStatus = String(args.data.status);
+                return { count: 1 };
+              }
+              return { count: 0 };
             },
           },
           auditLog: {
@@ -702,6 +730,8 @@ describe('@orbit/escalation-worker', () => {
       auditLogId: 'audit-1',
       outboxEventId: '99999999-9999-4999-8999-999999999999',
     });
+    expect(assignmentStatus).toBe('cancelled');
+    expect(responderStatus).toBe('on-duty');
     expect(auditLogs).toHaveLength(1);
     expect(outboxEvents).toHaveLength(1);
 
@@ -716,6 +746,184 @@ describe('@orbit/escalation-worker', () => {
     expect(second).toEqual({ escalated: false, reason: 'assignment_inactive' });
     expect(auditLogs).toHaveLength(1);
     expect(outboxEvents).toHaveLength(1);
+
+    // When another active assignment exists, responder stays 'dispatched'
+    attemptStatus = 'ringing';
+    assignmentStatus = 'calling';
+    releasedAt = null;
+    responderStatus = 'dispatched';
+    hasOtherActiveAssignment = true;
+    await repository.escalateAttemptAtomic({
+      attemptId: ATTEMPT_1_ID,
+      assignmentId: ASSIGNMENT_ID,
+      nextAttemptStatus: 'no_response',
+      releaseAssignment: true,
+      escalationReason: 'no_response_timeout',
+      now: NOW,
+    });
+    expect(assignmentStatus).toBe('cancelled');
+    expect(responderStatus).toBe('dispatched');
+  });
+
+  it('scans failed attempts immediately, cancels assignment, preserves errorMessage, and restores responder iff no other active assignment exists', async () => {
+    const repository = new InMemoryEscalationRepository();
+    const { publisher, events } = createRecordingPublisher();
+
+    repository.seedResponder({ id: RESPONDER_ID, status: 'dispatched', updatedAt: PAST_DEADLINE });
+    seedActiveAssignment(repository, { status: 'reserved' });
+    repository.seedAttempt({
+      id: ATTEMPT_1_ID,
+      assignmentId: ASSIGNMENT_ID,
+      provider: 'vapi',
+      providerCallId: null,
+      status: 'failed',
+      deadlineAt: FUTURE_DEADLINE,
+      errorMessage: 'Vapi HTTP 400; Twilio HTTP 400',
+      createdAt: PAST_DEADLINE,
+      updatedAt: PAST_DEADLINE,
+    });
+
+    const worker = createEscalationWorker({
+      config: baseConfig,
+      repository,
+      publisher,
+      logger: createLogger({ service: 'escalation-test', level: 'silent' }),
+    });
+
+    const result = await worker.runOnce(NOW);
+    expect(result.scanned).toBe(1);
+    expect(result.escalated).toBe(1);
+
+    expect(repository.getAttempt(ATTEMPT_1_ID)?.status).toBe('failed');
+    expect(repository.getAttempt(ATTEMPT_1_ID)?.errorMessage).toBe(
+      'Vapi HTTP 400; Twilio HTTP 400'
+    );
+    expect(repository.getAssignment(ASSIGNMENT_ID)?.status).toBe('cancelled');
+    expect(repository.getAssignment(ASSIGNMENT_ID)?.releasedAt).toEqual(NOW);
+    expect(repository.getResponder(RESPONDER_ID)?.status).toBe('on-duty');
+    expect(events[0]?.payload.reason).toBe('attempt_failed');
+    expect(events[0]?.payload.nextAttemptStatus).toBe('failed');
+
+    // Responder with another active assignment stays 'dispatched' on release
+    const repo2 = new InMemoryEscalationRepository();
+    repo2.seedResponder({ id: RESPONDER_ID, status: 'dispatched', updatedAt: PAST_DEADLINE });
+    seedActiveAssignment(repo2, { id: '44444444-4444-4444-8444-444444444491', status: 'calling' });
+    seedActiveAssignment(repo2, {
+      id: '44444444-4444-4444-8444-444444444492',
+      status: 'acknowledged',
+    });
+    seedAttempt(repo2, {
+      id: '55555555-5555-4555-8555-555555555591',
+      assignmentId: '44444444-4444-4444-8444-444444444491',
+      status: 'failed',
+      deadlineAt: FUTURE_DEADLINE,
+    });
+
+    const worker2 = createEscalationWorker({
+      config: baseConfig,
+      repository: repo2,
+      logger: createLogger({ service: 'escalation-test', level: 'silent' }),
+    });
+    await worker2.runOnce(NOW);
+    expect(repo2.getAssignment('44444444-4444-4444-8444-444444444491')?.status).toBe('cancelled');
+    expect(repo2.getResponder(RESPONDER_ID)?.status).toBe('dispatched');
+
+    // Off-duty responder is never clobbered back to on-duty
+    const repo3 = new InMemoryEscalationRepository();
+    repo3.seedResponder({ id: RESPONDER_ID, status: 'off-duty', updatedAt: PAST_DEADLINE });
+    seedActiveAssignment(repo3, { status: 'calling' });
+    seedAttempt(repo3, { status: 'failed', deadlineAt: FUTURE_DEADLINE });
+    const worker3 = createEscalationWorker({
+      config: baseConfig,
+      repository: repo3,
+      logger: createLogger({ service: 'escalation-test', level: 'silent' }),
+    });
+    await worker3.runOnce(NOW);
+    expect(repo3.getResponder(RESPONDER_ID)?.status).toBe('off-duty');
+  });
+
+  it('createEscalationConsumer parses DispatchEscalationRequestedEventV1 and logs structured notifications', async () => {
+    const logLines: string[] = [];
+    const destination = new Writable({
+      write(chunk, _encoding, callback) {
+        logLines.push(chunk.toString());
+        callback();
+      },
+    });
+    const logger = createLogger({
+      service: 'escalation-consumer-test',
+      level: 'info',
+      destination,
+    });
+
+    const event: DispatchEscalationRequestedEventV1 = {
+      eventId: '88888888-8888-4888-8888-888888888889',
+      eventType: ESCALATION_EVENT_TYPE,
+      schemaVersion: 1,
+      occurredAt: NOW.toISOString(),
+      correlationId: 'corr-consumer-1',
+      jurisdictionId: JURISDICTION_ID,
+      payload: {
+        incidentId: INCIDENT_ID,
+        assignmentId: ASSIGNMENT_ID,
+        attemptId: ATTEMPT_1_ID,
+        responderId: RESPONDER_ID,
+        unitId: 'AMB-101',
+        serviceType: 'ambulance',
+        previousAttemptStatus: 'failed',
+        nextAttemptStatus: 'failed',
+        reason: 'attempt_failed',
+        attemptCount: 3,
+        supervisorAttentionRequired: true,
+        assignmentReleased: true,
+        deadlineAt: PAST_DEADLINE.toISOString(),
+        escalatedAt: NOW.toISOString(),
+      },
+    };
+
+    const deletedHandles: string[] = [];
+    const queue = [
+      { MessageId: 'esc-m-1', ReceiptHandle: 'esc-rh-1', Body: JSON.stringify(event) },
+    ];
+    const fakeSqsClient = {
+      async send(command: ReceiveMessageCommand | DeleteMessageCommand) {
+        if (command.constructor.name === 'ReceiveMessageCommand') {
+          return { Messages: queue.splice(0, queue.length) };
+        }
+        if (command.constructor.name === 'DeleteMessageCommand') {
+          const handle = (command as DeleteMessageCommand).input.ReceiptHandle;
+          if (handle !== undefined) {
+            deletedHandles.push(handle);
+          }
+          return {};
+        }
+        return {};
+      },
+    } as unknown as SqsConsumerClient;
+
+    const consumer = createEscalationConsumer({
+      client: fakeSqsClient,
+      queueUrl: 'http://localhost:9324/000000000000/emergency-escalation',
+      logger,
+      waitTimeSeconds: 0,
+    });
+
+    const result = await consumer.pollOnce();
+    expect(result.succeeded).toHaveLength(1);
+    expect(result.failed).toHaveLength(0);
+    expect(deletedHandles).toEqual(['esc-rh-1']);
+
+    const parsedLogs = logLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const notificationLog = parsedLogs.find(
+      (entry) => entry['msg'] === 'Supervisor attention required for dispatch escalation'
+    );
+    expect(notificationLog).toMatchObject({
+      incidentId: INCIDENT_ID,
+      assignmentId: ASSIGNMENT_ID,
+      attemptId: ATTEMPT_1_ID,
+      reason: 'attempt_failed',
+      supervisorAttentionRequired: true,
+    });
   });
 
   it('start and stop manage the periodic worker lifecycle cleanly', async () => {
