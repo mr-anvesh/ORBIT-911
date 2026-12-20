@@ -293,12 +293,13 @@ describe('@orbit/intake-service gRPC microservice', () => {
     expect(first).toBeDefined();
     expect(first?.deduplicated).toBe(false);
     expect(first?.status).toBe('new');
+    expect(first?.trackingToken.split('.')).toHaveLength(3);
 
     for (const replay of responses.slice(1)) {
       expect(replay.deduplicated).toBe(true);
       expect(replay.incidentId).toBe(first?.incidentId);
       expect(replay.status).toBe('new');
-      expect(replay.trackingToken.split('.')).toHaveLength(3);
+      expect(replay.trackingToken).toBe('');
     }
 
     expect(repository.getIncidents().length - initialCount).toBe(1);
@@ -336,8 +337,10 @@ describe('@orbit/intake-service gRPC microservice', () => {
     });
 
     expect(first.deduplicated).toBe(false);
+    expect(first.trackingToken.split('.')).toHaveLength(3);
     expect(second.deduplicated).toBe(true);
     expect(second.incidentId).toBe(first.incidentId);
+    expect(second.trackingToken).toBe('');
     expect(repository.getIncidents().length - initialIncidents).toBe(1);
     expect(repository.getOutboxEvents().length - initialOutbox).toBe(1);
     expect(await repository.findWebhookEvent('vapi', 'evt-corr-a')).not.toBeNull();
@@ -586,6 +589,7 @@ describe('@orbit/intake-service gRPC microservice', () => {
     });
 
     expect(created.deduplicated).toBe(false);
+    expect(created.trackingToken.split('.')).toHaveLength(3);
     expect(executeRawCalls).toBe(1);
     expect(incidents).toHaveLength(1);
     expect(outboxRows).toHaveLength(1);
@@ -602,6 +606,7 @@ describe('@orbit/intake-service gRPC microservice', () => {
     });
     expect(replayed.deduplicated).toBe(true);
     expect(replayed.incidentId).toBe(created.incidentId);
+    expect(replayed.trackingToken).toBe('');
     expect(incidents).toHaveLength(1);
     expect(outboxRows).toHaveLength(1);
 
@@ -617,6 +622,7 @@ describe('@orbit/intake-service gRPC microservice', () => {
     });
     expect(raced.deduplicated).toBe(true);
     expect(raced.incidentId).toBe(created.incidentId);
+    expect(raced.trackingToken).toBe('');
     expect(incidents).toHaveLength(1);
     expect(outboxRows).toHaveLength(1);
 

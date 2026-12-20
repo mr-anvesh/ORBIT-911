@@ -610,6 +610,128 @@ describe('NotificationRouter', () => {
     expect(published).toHaveLength(6);
     expect(sent.filter((m) => m.channel === 'ses')).toHaveLength(3);
   });
+
+  it('routes dispatch.attempt_requested to private unit assignment.delta with status reserved', async () => {
+    const { client: publisher, published } = createFakePublisher();
+    const { dispatcher, sent } = createFakeDispatcher();
+    const router = new NotificationRouter({
+      publisher,
+      dispatcher,
+      dedupStore: new InMemoryNotificationDedupStore(),
+    });
+
+    const attemptEvent: DomainEventV1 = {
+      eventId: makeUuid(501),
+      schemaVersion: 1,
+      eventType: 'dispatch.attempt_requested',
+      occurredAt: OCCURRED_AT,
+      correlationId: 'corr-attempt-501',
+      jurisdictionId: JURISDICTION_A,
+      payload: {
+        incidentId: INCIDENT_A,
+        assignmentId: ASSIGNMENT_1,
+        attemptId: makeUuid(502),
+        responderId: RESPONDER_1,
+        unitId: 'FIRE-07',
+        serviceType: 'fire',
+        targetPhone: '+15551234567',
+        idempotencyKey: 'idem-attempt-501',
+        deadlineAt: '2026-12-20T00:05:00.000Z',
+      },
+    };
+
+    const result = await router.route(attemptEvent);
+    expect(result.status).toBe('processed');
+    expect(result.degraded).toBe(false);
+    expect(result.publishedChannels).toEqual([realtimeUnitChannel('FIRE-07')]);
+
+    expect(published).toHaveLength(1);
+    const record = published[0];
+    expect(record).toBeDefined();
+    if (record !== undefined) {
+      expect(matchesRealtimeGatewayScope(record.channel, record.event)).toBe(true);
+      expect(record.event).toMatchObject({
+        type: 'assignment.delta',
+        unitId: 'FIRE-07',
+        assignmentId: ASSIGNMENT_1,
+        incidentId: INCIDENT_A,
+        status: 'reserved',
+        timestamp: OCCURRED_AT,
+      });
+    }
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.channel).toBe('sns');
+  });
+
+  it('throws on SNS/SES failure or open breaker in production, releases dedup lock, and keeps Redis delta published', async () => {
+    const { client: publisher, published } = createFakePublisher();
+    const { dispatcher } = createFakeDispatcher(async (message) => {
+      if (message.channel === 'sns') {
+        throw new Error('Transient SNS outage');
+      }
+      return {
+        provider: 'ses',
+        messageId: `ses:${message.eventId}`,
+        dryRun: false,
+      };
+    });
+    const dedupStore = new InMemoryNotificationDedupStore();
+    const router = new NotificationRouter({
+      publisher,
+      dispatcher,
+      dedupStore,
+      nodeEnv: 'production',
+      dryRun: false,
+      failureThreshold: 1,
+      resetTimeoutMs: 60_000,
+    });
+
+    const [event] = makeAllFiveEvents();
+    expect(event).toBeDefined();
+    if (event === undefined) {
+      return;
+    }
+
+    await expect(router.route(event)).rejects.toMatchObject({
+      code: 'PROVIDER_UNAVAILABLE',
+    });
+    expect(published).toHaveLength(2);
+    // Dedup lock must be released so SQS retry is not dropped as duplicate.
+    expect(dedupStore.size()).toBe(0);
+    expect(router.getBreakerState('sns')).toBe('open');
+
+    // Retry while breaker is open must still throw in production instead of draining.
+    await expect(router.route(event)).rejects.toMatchObject({
+      code: 'PROVIDER_UNAVAILABLE',
+    });
+    expect(dedupStore.size()).toBe(0);
+  });
+
+  it('drains unconfigured delivery failures cleanly in development', async () => {
+    const { client: publisher, published } = createFakePublisher();
+    const router = new NotificationRouter({
+      publisher,
+      dispatcher: new HttpNotificationDispatcher({
+        nodeEnv: 'development',
+        dryRun: false,
+      }),
+      dedupStore: new InMemoryNotificationDedupStore(),
+      nodeEnv: 'development',
+      dryRun: false,
+    });
+
+    const [event] = makeAllFiveEvents();
+    expect(event).toBeDefined();
+    if (event === undefined) {
+      return;
+    }
+
+    const result = await router.route(event);
+    expect(result.status).toBe('processed');
+    expect(result.degraded).toBe(true);
+    expect(published).toHaveLength(2);
+  });
 });
 
 describe('createNotificationWorker SQS consumer integration', () => {
@@ -691,5 +813,40 @@ describe('createNotificationWorker SQS consumer integration', () => {
     ]);
     expect(published).toHaveLength(2);
     expect(sent).toHaveLength(2);
+  });
+
+  it('leaves SQS message undeleted and backs off visibility on production delivery failure', async () => {
+    const [validApproved] = makeAllFiveEvents().slice(1, 2);
+    const {
+      client: sqsClient,
+      deletedHandles,
+      visibilityChanges,
+    } = createFakeSqsClient([
+      {
+        MessageId: 'msg-prod-fail',
+        ReceiptHandle: 'rh-prod-fail',
+        Body: JSON.stringify(validApproved),
+        Attributes: { ApproximateReceiveCount: '1' },
+      },
+    ]);
+    const { client: publisher, published } = createFakePublisher();
+    const worker = createNotificationWorker({
+      config: loadNotificationWorkerConfig({ NODE_ENV: 'production' }),
+      publisher,
+      sqsClient,
+      queueUrl: QUEUE_URL,
+      logger: createLogger({ service: 'notification-worker-prod-test', level: 'silent' }),
+      waitTimeSeconds: 0,
+      backoff: { random: () => 0.5 },
+    });
+
+    const result = await worker.pollOnce();
+
+    expect(result.succeeded).toEqual([]);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]).toMatchObject({ messageId: 'msg-prod-fail', reason: 'handler_error' });
+    expect(deletedHandles).toEqual([]);
+    expect(visibilityChanges.map((v) => v.receiptHandle)).toEqual(['rh-prod-fail']);
+    expect(published).toHaveLength(2);
   });
 });

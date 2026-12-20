@@ -151,6 +151,8 @@ export function createNotificationWorker(
     dispatcher,
     dedupStore,
     logger,
+    nodeEnv: options.config.nodeEnv,
+    dryRun: options.config.notificationsDryRun,
     failureThreshold: options.config.circuitBreakerFailureThreshold,
     resetTimeoutMs: options.config.circuitBreakerResetTimeoutMs,
     ...(options.snsCircuitBreaker !== undefined
