@@ -1055,4 +1055,24 @@ describe('@orbit/realtime-gateway', () => {
       await resolvedApp.close();
     }
   });
+
+  it('allows unauthenticated /ws/responder upgrades in non-production when unitId is provided', async () => {
+    const anonConnected = await openRawWs({
+      port,
+      path: `/ws/responder?unitId=${UNIT_1}`,
+    });
+    expect(isUpgradeFailure(anonConnected)).toBe(false);
+    if (!isUpgradeFailure(anonConnected)) {
+      anonConnected.destroy();
+    }
+
+    const anonMissingUnit = await openRawWs({
+      port,
+      path: '/ws/responder',
+    });
+    expect(isUpgradeFailure(anonMissingUnit)).toBe(true);
+    if (isUpgradeFailure(anonMissingUnit)) {
+      expect(anonMissingUnit.statusCode).toBe(401);
+    }
+  });
 });

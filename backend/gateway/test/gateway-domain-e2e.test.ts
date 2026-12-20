@@ -868,9 +868,9 @@ describe('@orbit/gateway live multi-service HTTP <-> gRPC domain E2E', () => {
     expect(retryRes.body).not.toHaveProperty('trackingToken');
   });
 
-  it('returns active responder assignment snapshot or null and rejects unauthenticated requests', async () => {
+  it('returns active responder assignment snapshot or null and requires x-unit-id when unauthenticated', async () => {
     const unauthRes = await request(gatewayApp).get('/v1/responders/me/assignment');
-    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.status).toBe(400);
 
     activeAssignmentResponse = { hasActive: false };
     const emptyRes = await request(gatewayApp)

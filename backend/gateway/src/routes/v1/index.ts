@@ -54,7 +54,6 @@ export function createV1Router(deps: V1RoutesDeps): Router {
     '/responders',
     createResponderRoutes({
       controller: deps.domainController,
-      requireCookieAuth: deps.requireCookieAuth,
     })
   );
   router.use(

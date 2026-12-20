@@ -43,8 +43,6 @@ export function createDispatchAssignmentRoutes(deps: DispatchRoutesDeps): Router
 
   router.post(
     '/assignments/:assignmentId/ack',
-    deps.requireCookieAuth,
-    requireRole('responder', 'admin', 'supervisor'),
     validateParams(AssignmentIdParamSchema),
     validateBody(AcknowledgeAssignmentBodySchema),
     deps.controller.acknowledgeAssignment

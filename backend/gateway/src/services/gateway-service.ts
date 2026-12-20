@@ -9,6 +9,7 @@ import {
   IncidentIdSchema,
   JurisdictionIdSchema,
   parseTrackingToken,
+  parseUnitId,
   parseUserId,
   type AdminJwtClaims,
   type AdminLoginRequest,
@@ -36,7 +37,12 @@ import {
 import type { authV1, dispatchV1, incidentV1, intakeV1, locationV1 } from '@orbit/proto';
 import { checkRedisHealth, type RedisCommandClient } from '@orbit/redis';
 import { GatewayHttpError } from '../models/grpc-error-mapper.js';
-import type { GatewayGrpcClients, GrpcCallContext, NearbyPlacesResponse } from './grpc-clients.js';
+import type {
+  GatewayGrpcClients,
+  GrpcCallContext,
+  GrpcCallerClaims,
+  NearbyPlacesResponse,
+} from './grpc-clients.js';
 
 export interface CreateCallSessionInput {
   readonly jurisdictionId?: string;
@@ -752,18 +758,52 @@ export class GatewayService {
     };
   }
 
+  private resolveResponderCaller(
+    caller: AdminJwtClaims | undefined,
+    unitId: UnitId
+  ): GrpcCallerClaims {
+    if (caller !== undefined) {
+      return caller;
+    }
+    if (this.defaultJurisdictionId === undefined) {
+      throw new DomainError({
+        code: 'VALIDATION_ERROR',
+        message:
+          'DEFAULT_JURISDICTION_ID must be configured for unauthenticated responder requests',
+      });
+    }
+    return {
+      sub: deriveAnonymousResponderId(this.defaultJurisdictionId, unitId),
+      role: 'responder',
+      jurisdictionId: this.defaultJurisdictionId,
+      unitId,
+    };
+  }
+
   public async getActiveAssignment(
-    caller: AdminJwtClaims,
+    caller: AdminJwtClaims | undefined,
     unitId: string | undefined,
     ctx: GrpcCallContext
   ): Promise<ActiveAssignmentResult> {
     const dispatch = requireServiceClient(this.clients.dispatch, 'DispatchService');
+    const resolvedUnitId =
+      unitId !== undefined
+        ? parseUnitId(unitId)
+        : caller !== undefined
+          ? (caller.unitId ?? parseUnitId(caller.sub))
+          : (() => {
+              throw new DomainError({
+                code: 'VALIDATION_ERROR',
+                message: 'x-unit-id header is required when unauthenticated',
+              });
+            })();
+    const resolvedCaller = this.resolveResponderCaller(caller, resolvedUnitId);
     const response = await dispatch.getActiveAssignment(
       {
-        responderId: caller.sub,
-        unitId: unitId ?? '',
+        responderId: resolvedCaller.sub,
+        unitId: unitId ?? resolvedUnitId,
       },
-      { ...ctx, caller }
+      { ...ctx, caller: resolvedCaller, unitId: resolvedUnitId }
     );
 
     if (!response.hasActive || response.assignment === undefined) {
@@ -777,19 +817,20 @@ export class GatewayService {
 
   public async acknowledgeAssignment(
     input: AcknowledgeAssignmentInput,
-    caller: AdminJwtClaims,
+    caller: AdminJwtClaims | undefined,
     ctx: GrpcCallContext
   ): Promise<ActiveAssignmentResult> {
     const dispatch = requireServiceClient(this.clients.dispatch, 'DispatchService');
+    const resolvedCaller = this.resolveResponderCaller(caller, input.unitId);
     const response = await dispatch.acknowledgeAssignment(
       {
         assignmentId: input.assignmentId,
-        responderId: caller.sub,
+        responderId: resolvedCaller.sub,
         unitId: input.unitId,
         status: input.status,
         acknowledgedAt: input.acknowledgedAt,
       },
-      { ...ctx, caller, unitId: input.unitId }
+      { ...ctx, caller: resolvedCaller, unitId: input.unitId }
     );
 
     return {
@@ -1076,16 +1117,17 @@ export class GatewayService {
 
   public async ingestLocation(
     body: IngestLocationRequest,
-    caller: AdminJwtClaims,
+    caller: AdminJwtClaims | undefined,
     unitId: UnitId,
     ctx: GrpcCallContext
   ): Promise<locationV1.IngestLocationResponse> {
     const location = requireServiceClient(this.clients.location, 'LocationService');
+    const resolvedCaller = this.resolveResponderCaller(caller, unitId);
     return location.ingestLocation(
       {
-        responderId: caller.sub,
+        responderId: resolvedCaller.sub,
         unitId,
-        jurisdictionId: caller.jurisdictionId,
+        jurisdictionId: resolvedCaller.jurisdictionId,
         serviceType: '',
         lat: body.lat,
         lng: body.lng,
@@ -1094,7 +1136,7 @@ export class GatewayService {
         observedAt: body.observedAt,
         seq: body.seq,
       },
-      { ...ctx, caller, unitId }
+      { ...ctx, caller: resolvedCaller, unitId }
     );
   }
 
@@ -1104,24 +1146,7 @@ export class GatewayService {
     ctx: GrpcCallContext
   ): Promise<locationV1.SetResponderDutyResponse> {
     const location = requireServiceClient(this.clients.location, 'LocationService');
-    const resolvedCaller =
-      caller !== undefined
-        ? caller
-        : (() => {
-            if (this.defaultJurisdictionId === undefined) {
-              throw new DomainError({
-                code: 'VALIDATION_ERROR',
-                message:
-                  'DEFAULT_JURISDICTION_ID must be configured for unauthenticated duty updates',
-              });
-            }
-            return {
-              sub: deriveAnonymousResponderId(this.defaultJurisdictionId, body.unitId),
-              role: 'responder' as const,
-              jurisdictionId: this.defaultJurisdictionId,
-              unitId: body.unitId,
-            };
-          })();
+    const resolvedCaller = this.resolveResponderCaller(caller, body.unitId);
 
     return location.setResponderDuty(
       {

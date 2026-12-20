@@ -31,10 +31,15 @@ export function ResponderPage() {
   const seqRef = useRef(0);
   const lastPingAtRef = useRef(0);
   const watchIdRef = useRef<number | null>(null);
+  const unitIdRef = useRef(unitId);
+  unitIdRef.current = unitId;
 
   const fetchAssignmentSnapshot = useCallback(async () => {
     try {
-      const active = await apiClient.getActiveResponderAssignment();
+      const trimmedUnitId = unitIdRef.current.trim();
+      const active = await apiClient.getActiveResponderAssignment(
+        trimmedUnitId.length > 0 ? trimmedUnitId : undefined
+      );
       setAssignment(active);
       if (active) {
         setDutyStatus('dispatched');
@@ -114,14 +119,17 @@ export function ResponderPage() {
         setSeqCount(seq);
 
         apiClient
-          .pingResponderLocation({
-            lat: nextCoords.lat,
-            lng: nextCoords.lng,
-            accuracy: position.coords.accuracy,
-            heading: position.coords.heading ?? undefined,
-            observedAt: new Date(position.timestamp).toISOString(),
-            seq,
-          })
+          .pingResponderLocation(
+            {
+              lat: nextCoords.lat,
+              lng: nextCoords.lng,
+              accuracy: position.coords.accuracy,
+              heading: position.coords.heading ?? undefined,
+              observedAt: new Date(position.timestamp).toISOString(),
+              seq,
+            },
+            unitIdRef.current.trim() || undefined
+          )
           .catch((err) => {
             if (err instanceof ApiError || err instanceof Error) {
               setErrorMessage(err.message);

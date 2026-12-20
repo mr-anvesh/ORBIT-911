@@ -125,6 +125,29 @@ function extractAdminCookieToken(req: Request): string | undefined {
   return undefined;
 }
 
+async function resolveOptionalResponderCaller(
+  req: Request,
+  jwksVerifier: Pick<JwksVerifier, 'verifyAdminJwt'>
+): Promise<AdminJwtClaims | undefined> {
+  const cookieToken = extractAdminCookieToken(req);
+  if (cookieToken === undefined) {
+    return undefined;
+  }
+  try {
+    const verified = await jwksVerifier.verifyAdminJwt(cookieToken);
+    if (
+      verified.role === 'responder' ||
+      verified.role === 'admin' ||
+      verified.role === 'supervisor'
+    ) {
+      return verified;
+    }
+  } catch {
+    // Responder endpoints do not require a cookie; ignore expired/invalid cookies.
+  }
+  return undefined;
+}
+
 function verifyWebhookSecret(
   req: Request,
   expectedSecret: string | undefined,
@@ -310,7 +333,7 @@ export function createDomainController(
     },
 
     async acknowledgeAssignment(req: Request, res: Response): Promise<void> {
-      const caller = requireRequestAuth(req);
+      const caller = await resolveOptionalResponderCaller(req, jwksVerifier);
       const params = getValidatedParams(req, AssignmentIdParamSchema);
       const body = getValidatedBody(req, AcknowledgeAssignmentBodySchema);
       const headerUnitId = req.get('x-unit-id')?.trim();
@@ -318,7 +341,14 @@ export function createDomainController(
         body.unitId ??
         (headerUnitId !== undefined && headerUnitId.length > 0
           ? parseUnitId(headerUnitId)
-          : (caller.unitId ?? parseUnitId(caller.sub)));
+          : caller !== undefined
+            ? (caller.unitId ?? parseUnitId(caller.sub))
+            : (() => {
+                throw new DomainError({
+                  code: 'VALIDATION_ERROR',
+                  message: 'unitId or x-unit-id header is required when unauthenticated',
+                });
+              })());
       const status = body.status ?? (body.accepted === false ? 'cancelled' : 'acknowledged');
       const acknowledgedAt = body.acknowledgedAt ?? new Date().toISOString();
 
@@ -336,13 +366,20 @@ export function createDomainController(
     },
 
     async ingestLocation(req: Request, res: Response): Promise<void> {
-      const caller = requireRequestAuth(req);
+      const caller = await resolveOptionalResponderCaller(req, jwksVerifier);
       const body = getValidatedBody(req, IngestLocationRequestSchema);
       const headerUnitId = req.get('x-unit-id')?.trim();
       const unitId =
         headerUnitId !== undefined && headerUnitId.length > 0
           ? parseUnitId(headerUnitId)
-          : (caller.unitId ?? parseUnitId(caller.sub));
+          : caller !== undefined
+            ? (caller.unitId ?? parseUnitId(caller.sub))
+            : (() => {
+                throw new DomainError({
+                  code: 'VALIDATION_ERROR',
+                  message: 'x-unit-id header is required when unauthenticated',
+                });
+              })();
 
       const response = await gatewayService.ingestLocation(
         body,
@@ -355,22 +392,7 @@ export function createDomainController(
 
     async setResponderDuty(req: Request, res: Response): Promise<void> {
       const body = getValidatedBody(req, SetResponderDutyRequestSchema);
-      let caller: AdminJwtClaims | undefined;
-      const cookieToken = extractAdminCookieToken(req);
-      if (cookieToken !== undefined) {
-        try {
-          const verified = await jwksVerifier.verifyAdminJwt(cookieToken);
-          if (
-            verified.role === 'responder' ||
-            verified.role === 'admin' ||
-            verified.role === 'supervisor'
-          ) {
-            caller = verified;
-          }
-        } catch {
-          // Duty toggle does not require a cookie; ignore expired/invalid cookies.
-        }
-      }
+      const caller = await resolveOptionalResponderCaller(req, jwksVerifier);
       const response = await gatewayService.setResponderDuty(
         body,
         caller,
@@ -380,7 +402,7 @@ export function createDomainController(
     },
 
     async getActiveAssignment(req: Request, res: Response): Promise<void> {
-      const caller = requireRequestAuth(req);
+      const caller = await resolveOptionalResponderCaller(req, jwksVerifier);
       const rawUnitId = req.get('x-unit-id')?.trim();
       const headerUnitId = rawUnitId !== undefined && rawUnitId.length > 0 ? rawUnitId : undefined;
       const response = await gatewayService.getActiveAssignment(

@@ -422,9 +422,16 @@ export class OrbitApiClient {
     );
   }
 
-  public pingResponderLocation(input: LocationPingInput): Promise<IngestLocationResponse> {
+  public pingResponderLocation(
+    input: LocationPingInput,
+    unitId?: string
+  ): Promise<IngestLocationResponse> {
+    const trimmedUnitId = unitId?.trim();
     return this.request('/v1/responders/me/location', IngestLocationResponseSchema, {
       method: 'POST',
+      ...(trimmedUnitId !== undefined && trimmedUnitId.length > 0
+        ? { headers: { 'X-Unit-Id': trimmedUnitId } }
+        : {}),
       body: input,
     });
   }
@@ -436,13 +443,18 @@ export class OrbitApiClient {
     });
   }
 
-  public getActiveResponderAssignment(): Promise<ResponderAssignmentSnapshot | null> {
+  public getActiveResponderAssignment(
+    unitId?: string
+  ): Promise<ResponderAssignmentSnapshot | null> {
     const responseSchema = z.object({
       assignment: ResponderAssignmentSnapshotSchema.nullable(),
     });
-    return this.request('/v1/responders/me/assignment', responseSchema).then(
-      (res) => res.assignment
-    );
+    const trimmedUnitId = unitId?.trim();
+    return this.request('/v1/responders/me/assignment', responseSchema, {
+      ...(trimmedUnitId !== undefined && trimmedUnitId.length > 0
+        ? { headers: { 'X-Unit-Id': trimmedUnitId } }
+        : {}),
+    }).then((res) => res.assignment);
   }
 
   public acknowledgeAssignment(

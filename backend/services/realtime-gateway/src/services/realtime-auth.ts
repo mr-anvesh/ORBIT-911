@@ -32,7 +32,7 @@ export type AuthenticatedWsSession =
   | {
       readonly kind: 'responder';
       readonly room: RoomKey;
-      readonly claims: AdminJwtClaims;
+      readonly claims?: AdminJwtClaims;
       readonly unitId: UnitId;
       readonly subjectId: string;
     }
@@ -313,27 +313,9 @@ export class RealtimeAuthService {
     req: IncomingMessage,
     requestedUnitId: string | undefined
   ): Promise<RealtimeAuthResult> {
-    const verified = await this.verifyCookieAdminJwt(req);
-    if (!verified.ok) {
-      return verified;
-    }
-
-    if (!RESPONDER_ROUTE_ROLES.has(verified.claims.role)) {
-      return {
-        ok: false,
-        statusCode: 403,
-        code: 'FORBIDDEN',
-        message: 'Insufficient role for /ws/responder',
-      };
-    }
-
     const headerUnitResult = readOptionalHeaderUnitId(req);
     if (!headerUnitResult.ok) {
       return headerUnitResult;
-    }
-    const jwtUnitResult = readOptionalJwtUnitId(verified.claims);
-    if (!jwtUnitResult.ok) {
-      return jwtUnitResult;
     }
 
     let parsedRequestedUnitId: UnitId | undefined;
@@ -351,6 +333,50 @@ export class RealtimeAuthService {
     }
 
     const headerUnitId = headerUnitResult.unitId;
+    if (
+      parsedRequestedUnitId !== undefined &&
+      headerUnitId !== undefined &&
+      parsedRequestedUnitId !== headerUnitId
+    ) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Requested unitId does not match x-orbit-unit-id header',
+      };
+    }
+
+    const verified = await this.verifyCookieAdminJwt(req);
+    if (!verified.ok) {
+      const anonymousUnitId = parsedRequestedUnitId ?? headerUnitId;
+      if (this.nodeEnv !== 'production' && anonymousUnitId !== undefined) {
+        return {
+          ok: true,
+          session: {
+            kind: 'responder',
+            room: unitRoom(anonymousUnitId),
+            unitId: anonymousUnitId,
+            subjectId: `anonymous:${anonymousUnitId}`,
+          },
+        };
+      }
+      return verified;
+    }
+
+    if (!RESPONDER_ROUTE_ROLES.has(verified.claims.role)) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Insufficient role for /ws/responder',
+      };
+    }
+
+    const jwtUnitResult = readOptionalJwtUnitId(verified.claims);
+    if (!jwtUnitResult.ok) {
+      return jwtUnitResult;
+    }
+
     const jwtUnitId = jwtUnitResult.unitId;
 
     if (headerUnitId !== undefined && jwtUnitId !== undefined && headerUnitId !== jwtUnitId) {
@@ -372,19 +398,6 @@ export class RealtimeAuthService {
         statusCode: 403,
         code: 'FORBIDDEN',
         message: 'Requested unitId does not match authenticated responder unit',
-      };
-    }
-
-    if (
-      parsedRequestedUnitId !== undefined &&
-      headerUnitId !== undefined &&
-      parsedRequestedUnitId !== headerUnitId
-    ) {
-      return {
-        ok: false,
-        statusCode: 403,
-        code: 'FORBIDDEN',
-        message: 'Requested unitId does not match x-orbit-unit-id header',
       };
     }
 

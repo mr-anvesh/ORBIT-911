@@ -379,7 +379,12 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
     });
 
     socket.on('data', (chunk: Buffer) => this.handleData(chunk));
-    socket.on('end', () => this.finalizeClose(1006, 'Connection ended'));
+    socket.on('end', () => {
+      if (!socket.destroyed) {
+        socket.end();
+      }
+      this.finalizeClose(1006, 'Connection ended');
+    });
     socket.on('close', () => this.finalizeClose(1006, 'Socket closed'));
     socket.on('error', (error: Error) => {
       if (!this.closed) {
