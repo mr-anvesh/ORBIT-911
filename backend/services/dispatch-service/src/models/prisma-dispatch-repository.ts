@@ -322,7 +322,8 @@ export class PrismaDispatchRepository implements DispatchRepository {
 
         if (
           existing.responderId !== input.responderId ||
-          existing.responder.unitId !== input.unitId
+          (String(input.unitId) !== String(input.responderId) &&
+            existing.responder.unitId !== input.unitId)
         ) {
           return { status: 'forbidden' };
         }

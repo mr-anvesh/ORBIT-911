@@ -11,10 +11,12 @@ import {
   ESCALATION_EVENT_TYPE,
   InMemoryEscalationRepository,
   PrismaEscalationRepository,
+  SqsEscalationNotificationPublisher,
   SqsEscalationPublisher,
   createEscalationWorker,
   loadEscalationWorkerConfig,
   type DispatchEscalationRequestedEventV1,
+  type EscalationNotificationPublisher,
   type EscalationPrismaAttemptRow,
   type EscalationPrismaClient,
   type EscalationPrismaTx,
@@ -114,6 +116,7 @@ describe('@orbit/escalation-worker', () => {
       sqsRegion: 'us-east-1',
       sqsEndpoint: undefined,
       sqsBaseQueueUrl: undefined,
+      notificationQueueUrl: undefined,
       databaseUrl: undefined,
     });
 
@@ -923,7 +926,145 @@ describe('@orbit/escalation-worker', () => {
       attemptId: ATTEMPT_1_ID,
       reason: 'attempt_failed',
       supervisorAttentionRequired: true,
+      notificationPublished: false,
     });
+  });
+
+  it('createEscalationConsumer publishes to notificationPublisher and propagates errors for SQS retry', async () => {
+    const event: DispatchEscalationRequestedEventV1 = {
+      eventId: '88888888-8888-4888-8888-888888888890',
+      eventType: ESCALATION_EVENT_TYPE,
+      schemaVersion: 1,
+      occurredAt: NOW.toISOString(),
+      correlationId: 'corr-consumer-notif-1',
+      jurisdictionId: JURISDICTION_ID,
+      payload: {
+        incidentId: INCIDENT_ID,
+        assignmentId: ASSIGNMENT_ID,
+        attemptId: ATTEMPT_1_ID,
+        responderId: RESPONDER_ID,
+        unitId: 'AMB-101',
+        serviceType: 'ambulance',
+        previousAttemptStatus: 'failed',
+        nextAttemptStatus: 'failed',
+        reason: 'attempt_failed',
+        attemptCount: 3,
+        supervisorAttentionRequired: true,
+        assignmentReleased: true,
+        deadlineAt: PAST_DEADLINE.toISOString(),
+        escalatedAt: NOW.toISOString(),
+      },
+    };
+
+    const publishedNotifications: Array<{
+      event: DispatchEscalationRequestedEventV1;
+      correlationId?: string;
+    }> = [];
+    const hookCalls: string[] = [];
+
+    const notificationPublisher: EscalationNotificationPublisher = {
+      publishNotification: async (publishedEvent, options) => {
+        publishedNotifications.push({
+          event: publishedEvent,
+          ...(options?.correlationId !== undefined ? { correlationId: options.correlationId } : {}),
+        });
+        return { messageId: 'notif-msg-1' };
+      },
+    };
+
+    const makeFakeSqs = (messageId: string, receiptHandle: string) => {
+      const deletedHandles: string[] = [];
+      const queue = [
+        { MessageId: messageId, ReceiptHandle: receiptHandle, Body: JSON.stringify(event) },
+      ];
+      const client = {
+        async send(command: ReceiveMessageCommand | DeleteMessageCommand) {
+          if (command.constructor.name === 'ReceiveMessageCommand') {
+            return { Messages: queue.splice(0, queue.length) };
+          }
+          if (command.constructor.name === 'DeleteMessageCommand') {
+            const handle = (command as DeleteMessageCommand).input.ReceiptHandle;
+            if (handle !== undefined) {
+              deletedHandles.push(handle);
+            }
+            return {};
+          }
+          return {};
+        },
+      } as unknown as SqsConsumerClient;
+      return { client, deletedHandles };
+    };
+
+    const okSqs = makeFakeSqs('esc-notif-1', 'esc-notif-rh-1');
+    const consumer = createEscalationConsumer({
+      client: okSqs.client,
+      queueUrl: 'http://localhost:9324/000000000000/emergency-escalation',
+      notificationPublisher,
+      onEscalation: (received) => {
+        hookCalls.push(received.eventId);
+      },
+      logger: createLogger({ service: 'escalation-consumer-test', level: 'silent' }),
+      waitTimeSeconds: 0,
+    });
+
+    const okResult = await consumer.pollOnce();
+    expect(okResult.succeeded).toHaveLength(1);
+    expect(okResult.failed).toHaveLength(0);
+    expect(okSqs.deletedHandles).toEqual(['esc-notif-rh-1']);
+    expect(publishedNotifications).toHaveLength(1);
+    expect(publishedNotifications[0]?.event.eventId).toBe(event.eventId);
+    expect(publishedNotifications[0]?.correlationId).toBe('corr-consumer-notif-1');
+    expect(hookCalls).toEqual([event.eventId]);
+
+    // Failure in notificationPublisher must propagate so SQS retries (message not deleted)
+    const failingPublisher: EscalationNotificationPublisher = {
+      publishNotification: async () => {
+        throw new Error('notification queue unavailable');
+      },
+    };
+    const failSqs = makeFakeSqs('esc-notif-2', 'esc-notif-rh-2');
+    const failingConsumer = createEscalationConsumer({
+      client: failSqs.client,
+      queueUrl: 'http://localhost:9324/000000000000/emergency-escalation',
+      notificationPublisher: failingPublisher,
+      logger: createLogger({ service: 'escalation-consumer-test', level: 'silent' }),
+      waitTimeSeconds: 0,
+    });
+
+    const failResult = await failingConsumer.pollOnce();
+    expect(failResult.succeeded).toHaveLength(0);
+    expect(failResult.failed).toHaveLength(1);
+    expect(failSqs.deletedHandles).toEqual([]);
+
+    // SqsEscalationNotificationPublisher routes to explicit notification queue URL
+    const sentCommands: Parameters<SqsBatchSender['send']>[0][] = [];
+    const batchClient: SqsBatchSender = {
+      send: async (command) => {
+        sentCommands.push(command);
+        const id = command.input.Entries?.[0]?.Id ?? '';
+        return {
+          Successful: [{ Id: id, MessageId: 'sqs-notif-1', MD5OfMessageBody: 'md5' }],
+          Failed: [],
+          $metadata: {},
+        };
+      },
+    };
+
+    const sqsNotifPublisher = SqsEscalationNotificationPublisher.fromQueueUrl(
+      batchClient,
+      'http://localhost:9324/000000000000',
+      'http://localhost:9324/000000000000/custom-notification-queue'
+    );
+    const notifResult = await sqsNotifPublisher.publishNotification(event, {
+      correlationId: 'corr-notif-sqs-1',
+    });
+    expect(notifResult.messageId).toBe('sqs-notif-1');
+    expect(sentCommands[0]?.input.QueueUrl).toBe(
+      'http://localhost:9324/000000000000/custom-notification-queue'
+    );
+    expect(
+      sentCommands[0]?.input.Entries?.[0]?.MessageAttributes?.['x-correlation-id']?.StringValue
+    ).toBe('corr-notif-sqs-1');
   });
 
   it('start and stop manage the periodic worker lifecycle cleanly', async () => {

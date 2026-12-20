@@ -162,6 +162,10 @@ export class PrismaTelephonyRepository implements TelephonyRepository {
         status: {
           notIn: [...IDEMPOTENT_SKIP_STATUSES],
         },
+        assignment: {
+          releasedAt: null,
+          status: { not: 'cancelled' },
+        },
       },
       data: {
         status: 'calling',
@@ -221,17 +225,28 @@ export class PrismaTelephonyRepository implements TelephonyRepository {
   }
 }
 
+export interface SeedAssignmentRecord {
+  readonly id: string;
+  readonly status: string;
+  readonly releasedAt: Date | null;
+}
+
 /**
  * In-memory TelephonyRepository for deterministic unit tests and local harnesses.
  */
 export class InMemoryTelephonyRepository implements TelephonyRepository {
   private readonly attempts = new Map<string, DispatchAttemptRecord>();
   private readonly attemptIdsByKey = new Map<string, string>();
+  private readonly assignments = new Map<string, SeedAssignmentRecord>();
   private readonly incidents = new Map<string, DispatchIncidentDetails>();
 
   public seedAttempt(record: DispatchAttemptRecord): void {
     this.attempts.set(record.id, { ...record });
     this.attemptIdsByKey.set(record.idempotencyKey, record.id);
+  }
+
+  public seedAssignment(record: SeedAssignmentRecord): void {
+    this.assignments.set(record.id, { ...record });
   }
 
   public seedIncidentDetails(incidentId: string, details: DispatchIncidentDetails): void {
@@ -266,6 +281,14 @@ export class InMemoryTelephonyRepository implements TelephonyRepository {
     }
 
     if (shouldSkipDispatchAttempt(existing.status)) {
+      return { claimed: false, attempt: { ...existing } };
+    }
+
+    const assignment = this.assignments.get(existing.assignmentId);
+    if (
+      assignment !== undefined &&
+      (assignment.releasedAt !== null || assignment.status === 'cancelled')
+    ) {
       return { claimed: false, attempt: { ...existing } };
     }
 

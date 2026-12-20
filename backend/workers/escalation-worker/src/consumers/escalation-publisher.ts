@@ -1,3 +1,4 @@
+import { SQS_QUEUE_NAMES } from '@orbit/contracts';
 import {
   SqsBatchPublisher,
   buildQueueUrlMap,
@@ -71,6 +72,79 @@ export class SqsEscalationPublisher implements EscalationPublisher {
     const success = result.succeeded[0];
     if (success === undefined) {
       throw new Error(`No publish outcome returned for escalation event ${validated.eventId}`);
+    }
+
+    return {
+      ...(success.messageId.length > 0 ? { messageId: success.messageId } : {}),
+    };
+  }
+}
+
+export interface PublishNotificationOptions {
+  readonly correlationId?: string;
+  readonly traceparent?: string;
+}
+
+export interface EscalationNotificationPublisher {
+  publishNotification(
+    event: DispatchEscalationRequestedEventV1,
+    options?: PublishNotificationOptions
+  ): Promise<PublishEscalationResult>;
+}
+
+/**
+ * Publishes escalation alert events to the `notification-send` queue via `SqsBatchPublisher`.
+ */
+export class SqsEscalationNotificationPublisher implements EscalationNotificationPublisher {
+  private readonly publisher: BatchEventPublisher;
+
+  public constructor(options: SqsEscalationPublisherOptions) {
+    this.publisher = options.publisher;
+  }
+
+  public static fromQueueUrl(
+    client: SqsBatchSender,
+    baseQueueUrl: string,
+    notificationQueueUrl?: string
+  ): SqsEscalationNotificationPublisher {
+    const queueUrls = {
+      ...buildQueueUrlMap(baseQueueUrl),
+      ...(notificationQueueUrl !== undefined
+        ? { [SQS_QUEUE_NAMES.NOTIFICATION_SEND]: notificationQueueUrl }
+        : {}),
+    };
+    return new SqsEscalationNotificationPublisher({
+      publisher: new SqsBatchPublisher({ client, queueUrls }),
+    });
+  }
+
+  public async publishNotification(
+    event: DispatchEscalationRequestedEventV1,
+    options?: PublishNotificationOptions
+  ): Promise<PublishEscalationResult> {
+    const validated = DispatchEscalationRequestedEventV1Schema.parse(event);
+    const result = await this.publisher.publishBatch([
+      {
+        id: validated.eventId,
+        event: validated,
+        targetQueue: SQS_QUEUE_NAMES.NOTIFICATION_SEND,
+        correlationId: options?.correlationId ?? validated.correlationId,
+        ...(options?.traceparent !== undefined ? { traceparent: options.traceparent } : {}),
+      },
+    ]);
+
+    if (result.failed.length > 0) {
+      const failure = result.failed[0];
+      throw new Error(
+        `Failed to publish escalation notification ${validated.eventId} to queue ${failure?.queue ?? SQS_QUEUE_NAMES.NOTIFICATION_SEND}: ${failure?.code ?? 'UNKNOWN'} ${failure?.message ?? ''}`.trim()
+      );
+    }
+
+    const success = result.succeeded[0];
+    if (success === undefined) {
+      throw new Error(
+        `No publish outcome returned for escalation notification ${validated.eventId}`
+      );
     }
 
     return {

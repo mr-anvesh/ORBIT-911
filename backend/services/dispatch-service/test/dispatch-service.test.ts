@@ -1255,4 +1255,200 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
       await ctx.close();
     }
   });
+
+  it('allows owning responder to acknowledge with gateway fallback unitId === responderId while rejecting mismatched explicit unitId or different responderId', async () => {
+    const ctx = await withIsolatedApp();
+    try {
+      seedStandardScenario(ctx.repo);
+      ctx.finder.setCandidates([makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1)]);
+
+      await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_A_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'ack-fallback-unit-001',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        makeAuthMetadata()
+      );
+
+      const responderMetadata = makeAuthMetadata({
+        userId: RESPONDER_USER_ID,
+        role: 'responder',
+      });
+      const active = await unaryCall(
+        ctx.client.getActiveAssignment.bind(ctx.client),
+        { responderId: RESPONDER_1_ID, unitId: UNIT_1_ID },
+        responderMetadata
+      );
+      const assignmentId = parseAssignmentId(active.assignment?.assignmentId ?? '');
+
+      // Different responder passing unitId === their own responderId -> PERMISSION_DENIED
+      await expect(
+        unaryCall(
+          ctx.client.acknowledgeAssignment.bind(ctx.client),
+          {
+            assignmentId,
+            responderId: RESPONDER_2_ID,
+            unitId: RESPONDER_2_ID,
+            status: 'acknowledged',
+            acknowledgedAt: '2026-12-20T00:00:10.000Z',
+          },
+          responderMetadata
+        )
+      ).rejects.toMatchObject({ code: GrpcStatus.PERMISSION_DENIED });
+
+      // Owning responder passing mismatched explicit unitId -> PERMISSION_DENIED
+      await expect(
+        unaryCall(
+          ctx.client.acknowledgeAssignment.bind(ctx.client),
+          {
+            assignmentId,
+            responderId: RESPONDER_1_ID,
+            unitId: UNIT_2_ID,
+            status: 'acknowledged',
+            acknowledgedAt: '2026-12-20T00:00:10.000Z',
+          },
+          responderMetadata
+        )
+      ).rejects.toMatchObject({ code: GrpcStatus.PERMISSION_DENIED });
+
+      // Owning responder with fallback unitId === responderId succeeds
+      const ackRes = await unaryCall(
+        ctx.client.acknowledgeAssignment.bind(ctx.client),
+        {
+          assignmentId,
+          responderId: RESPONDER_1_ID,
+          unitId: RESPONDER_1_ID,
+          status: 'acknowledged',
+          acknowledgedAt: '2026-12-20T00:00:10.000Z',
+        },
+        responderMetadata
+      );
+      expect(ackRes.assignment?.status).toBe('acknowledged');
+      expect(ackRes.assignment?.unitId).toBe(UNIT_1_ID);
+
+      // Verify identical ownership rules in PrismaDispatchRepository
+      let persistedStatus = 'reserved';
+      const assignmentRow = {
+        id: assignmentId,
+        incidentId: INCIDENT_A_ID,
+        responderId: RESPONDER_1_ID,
+        serviceType: 'police',
+        status: persistedStatus,
+        notes: null,
+        releasedAt: null,
+        createdAt: fixedNow,
+        updatedAt: fixedNow,
+        responder: {
+          id: RESPONDER_1_ID,
+          jurisdictionId: JURISDICTION_ID,
+          unitId: UNIT_1_ID,
+          serviceType: 'police',
+          phoneNumber: PHONE_1,
+          status: 'dispatched',
+          createdAt: fixedNow,
+          updatedAt: fixedNow,
+        },
+        incident: {
+          id: INCIDENT_A_ID,
+          jurisdictionId: JURISDICTION_ID,
+          callId: null,
+          correlationId: null,
+          callerPhone: null,
+          callerLocation: { lat: 37.77, lng: -122.41, address: '1 Main St' },
+          transcript: null,
+          aiClassification: 'police',
+          aiSeverity: 'high',
+          aiSummary: 'Test incident',
+          aiRecommendedDispatch: ['police'],
+          aiStatus: 'completed',
+          aiNotes: null,
+          adminNotes: null,
+          status: 'dispatched',
+          version: 1,
+          createdAt: fixedNow,
+          updatedAt: fixedNow,
+        },
+      };
+
+      const prismaStub: DispatchPrismaClient = {
+        incident: { findFirst: async () => null },
+        dispatchAssignment: { findFirst: async () => null },
+        dispatchAttempt: { findUnique: async () => null },
+        $transaction: async (fn) => {
+          const tx: DispatchPrismaTx = {
+            $queryRaw: async () => [] as never,
+            incident: { update: async () => ({}) as never },
+            responder: { update: async () => ({}) as never },
+            dispatchAssignment: {
+              create: async () => ({}) as never,
+              findFirst: async () => null,
+              findUnique: async () => ({ ...assignmentRow, status: persistedStatus }),
+              update: async (args) => {
+                persistedStatus = String(args.data.status);
+                return { ...assignmentRow, status: persistedStatus };
+              },
+            },
+            dispatchAttempt: {
+              findUnique: async () => null,
+              findFirst: async () => null,
+              create: async () => ({}) as never,
+              update: async () => ({}) as never,
+            },
+            outboxEvent: {
+              create: async (args) => ({
+                id: args.data.id ?? '88888888-8888-4888-8888-888888888888',
+                aggregateType: args.data.aggregateType,
+                aggregateId: args.data.aggregateId,
+                eventType: args.data.eventType,
+                payload: args.data.payload as never,
+                attempts: 0,
+                leaseOwner: null,
+                leaseUntil: null,
+                publishedAt: null,
+                createdAt: fixedNow,
+              }),
+            },
+          };
+          return fn(tx);
+        },
+      };
+
+      const prismaRepo = new PrismaDispatchRepository(prismaStub);
+      const baseAck = {
+        assignmentId,
+        nextStatus: 'acknowledged' as const,
+        acknowledgedAt: fixedNow,
+        correlationId: parseCorrelationId('corr-prisma-ack-fallback'),
+      };
+
+      expect(
+        await prismaRepo.acknowledgeAssignmentAtomic({
+          ...baseAck,
+          responderId: RESPONDER_2_ID,
+          unitId: parseUnitId(RESPONDER_2_ID),
+        })
+      ).toEqual({ status: 'forbidden' });
+
+      expect(
+        await prismaRepo.acknowledgeAssignmentAtomic({
+          ...baseAck,
+          responderId: RESPONDER_1_ID,
+          unitId: UNIT_2_ID,
+        })
+      ).toEqual({ status: 'forbidden' });
+
+      const prismaOk = await prismaRepo.acknowledgeAssignmentAtomic({
+        ...baseAck,
+        responderId: RESPONDER_1_ID,
+        unitId: parseUnitId(RESPONDER_1_ID),
+      });
+      expect(prismaOk.status).toBe('acknowledged');
+    } finally {
+      await ctx.close();
+    }
+  });
 });
