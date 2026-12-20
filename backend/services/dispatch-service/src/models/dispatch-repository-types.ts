@@ -442,6 +442,7 @@ export function buildAcknowledgedOutboxPayload(input: {
   readonly attemptId?: AttemptId;
   readonly responderId: ResponderId;
   readonly unitId: UnitId;
+  readonly status?: AssignmentStatus;
   readonly acknowledgedAt: Date;
 }) {
   return DispatchAcknowledgedEventV1Schema.parse({
@@ -457,6 +458,7 @@ export function buildAcknowledgedOutboxPayload(input: {
       ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
       responderId: input.responderId,
       unitId: input.unitId,
+      ...(input.status !== undefined ? { status: input.status } : {}),
       acknowledgedAt: input.acknowledgedAt.toISOString(),
     },
   });

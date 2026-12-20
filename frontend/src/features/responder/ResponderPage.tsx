@@ -25,6 +25,7 @@ export function ResponderPage() {
   const [assignment, setAssignment] = useState<ResponderAssignmentSnapshot | null>(null);
   const [seqCount, setSeqCount] = useState(0);
   const [isAcknowledging, setIsAcknowledging] = useState(false);
+  const [isTogglingDuty, setIsTogglingDuty] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const seqRef = useRef(0);
@@ -143,7 +144,11 @@ export function ResponderPage() {
 
   const handleToggleDuty = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (isTogglingDuty) {
+      return;
+    }
     setErrorMessage(null);
+    setIsTogglingDuty(true);
     const nextStatus = dutyStatus === 'off-duty' ? 'on-duty' : 'off-duty';
 
     try {
@@ -165,6 +170,8 @@ export function ResponderPage() {
       const message =
         err instanceof ApiError || err instanceof Error ? err.message : 'Duty toggle failed';
       setErrorMessage(message);
+    } finally {
+      setIsTogglingDuty(false);
     }
   };
 

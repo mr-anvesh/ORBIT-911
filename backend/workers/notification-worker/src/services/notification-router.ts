@@ -530,38 +530,43 @@ export function mapNotificationEvent(
     }
 
     case 'dispatch.acknowledged': {
-      const severity: NotificationSeverity = 'medium';
-      const subject = `[ORBIT][MEDIUM] Unit ${event.payload.unitId} acknowledged incident ${event.payload.incidentId}`;
+      const assignmentStatus = event.payload.status ?? 'acknowledged';
+      const severity: NotificationSeverity = assignmentStatus === 'cancelled' ? 'high' : 'medium';
+      const subject = `[ORBIT][${severity.toUpperCase()}] Unit ${event.payload.unitId} ${assignmentStatus} incident ${event.payload.incidentId}`;
       const body = [
-        `Unit ${event.payload.unitId} (responder ${event.payload.responderId}) acknowledged assignment ${event.payload.assignmentId} for incident ${event.payload.incidentId}.`,
-        `Acknowledged at: ${event.payload.acknowledgedAt}`,
+        `Unit ${event.payload.unitId} (responder ${event.payload.responderId}) updated assignment ${event.payload.assignmentId} for incident ${event.payload.incidentId} to status '${assignmentStatus}'.`,
+        `Updated at: ${event.payload.acknowledgedAt}`,
       ].join('\n');
 
+      const realtimeTargets: RealtimeDeltaTarget[] = [
+        {
+          channel: realtimeUnitChannel(event.payload.unitId),
+          event: WsServerEventSchema.parse({
+            type: 'assignment.delta',
+            unitId: event.payload.unitId,
+            assignmentId: event.payload.assignmentId,
+            incidentId: event.payload.incidentId,
+            status: assignmentStatus,
+            seq,
+            timestamp: event.payload.acknowledgedAt,
+          }),
+        },
+      ];
+      if (assignmentStatus !== 'cancelled' && assignmentStatus !== 'completed') {
+        realtimeTargets.push({
+          channel: realtimeIncidentChannel(event.payload.incidentId),
+          event: WsServerEventSchema.parse({
+            type: 'tracking.delta',
+            incidentId: event.payload.incidentId,
+            incidentStatus: 'dispatched',
+            seq,
+            timestamp: event.payload.acknowledgedAt,
+          }),
+        });
+      }
+
       return {
-        realtimeTargets: [
-          {
-            channel: realtimeUnitChannel(event.payload.unitId),
-            event: WsServerEventSchema.parse({
-              type: 'assignment.delta',
-              unitId: event.payload.unitId,
-              assignmentId: event.payload.assignmentId,
-              incidentId: event.payload.incidentId,
-              status: 'acknowledged',
-              seq,
-              timestamp: event.payload.acknowledgedAt,
-            }),
-          },
-          {
-            channel: realtimeIncidentChannel(event.payload.incidentId),
-            event: WsServerEventSchema.parse({
-              type: 'tracking.delta',
-              incidentId: event.payload.incidentId,
-              incidentStatus: 'dispatched',
-              seq,
-              timestamp: event.payload.acknowledgedAt,
-            }),
-          },
-        ],
+        realtimeTargets,
         notifications: [
           createNotificationMessage(event, { channel: 'sns', severity, subject, body }),
         ],
@@ -690,30 +695,56 @@ export class NotificationRouter {
       };
     }
 
+    const safeRelease = async (key: string): Promise<void> => {
+      try {
+        await this.dedupStore.release?.(key);
+      } catch (releaseError) {
+        this.logger?.warn(
+          { err: releaseError, key, eventId: event.eventId },
+          'Failed to release notification dedup key after error'
+        );
+      }
+    };
+
     const plan = mapNotificationEvent(event, this.nextSeq());
     const publishedChannels: string[] = [];
     const dedupKey = event.eventId;
-    const realtimeKey = `${dedupKey}:realtime`;
     const deliveries: DeliveryOutcome[] = [];
     let degraded = false;
 
     try {
-      const realtimeAcquired = await this.dedupStore.tryAcquire(realtimeKey);
-      if (realtimeAcquired) {
+      for (const target of plan.realtimeTargets) {
+        const targetKey = `${dedupKey}:rt:${target.channel}`;
+        let targetAcquired: boolean;
         try {
-          for (const target of plan.realtimeTargets) {
-            await publishRealtimeEvent(this.publisher, target.channel, target.event);
-            publishedChannels.push(target.channel);
-          }
-        } catch (error) {
-          await this.dedupStore.release?.(realtimeKey);
-          throw error;
+          targetAcquired = await this.dedupStore.tryAcquire(targetKey);
+        } catch (acquireError) {
+          // Best-effort release in case Redis committed SET NX before timing out on reply.
+          await safeRelease(targetKey);
+          throw acquireError;
+        }
+        if (!targetAcquired) {
+          continue;
+        }
+        try {
+          await publishRealtimeEvent(this.publisher, target.channel, target.event);
+          publishedChannels.push(target.channel);
+        } catch (publishError) {
+          await safeRelease(targetKey);
+          throw publishError;
         }
       }
 
       for (const message of plan.notifications) {
         const channelKey = `${dedupKey}:channel:${message.channel}`;
-        const channelAcquired = await this.dedupStore.tryAcquire(channelKey);
+        let channelAcquired: boolean;
+        try {
+          channelAcquired = await this.dedupStore.tryAcquire(channelKey);
+        } catch (acquireError) {
+          // Best-effort release in case Redis committed SET NX before timing out on reply.
+          await safeRelease(channelKey);
+          throw acquireError;
+        }
         if (!channelAcquired) {
           this.logger?.info(
             { eventId: event.eventId, eventType: event.eventType, channel: message.channel },
@@ -724,13 +755,13 @@ export class NotificationRouter {
 
         const outcome = await this.dispatchWithBreaker(message);
         if (outcome.status === 'degraded' || outcome.status === 'failed') {
-          await this.dedupStore.release?.(channelKey);
+          await safeRelease(channelKey);
           degraded = true;
         }
         deliveries.push(outcome);
       }
     } catch (error) {
-      await this.dedupStore.release?.(event.eventId);
+      await safeRelease(event.eventId);
       throw error;
     }
 

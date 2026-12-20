@@ -378,6 +378,7 @@ export class PrismaDispatchRepository implements DispatchRepository {
           ...(latestAttempt !== null ? { attemptId: parseAttemptId(latestAttempt.id) } : {}),
           responderId: parseResponderId(existing.responderId),
           unitId: parseUnitId(existing.responder.unitId),
+          status: input.nextStatus,
           acknowledgedAt: input.acknowledgedAt,
         });
 

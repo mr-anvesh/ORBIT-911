@@ -339,6 +339,7 @@ export class InMemoryDispatchRepository implements DispatchRepository {
       ...(latestAttempt !== undefined ? { attemptId: latestAttempt.id } : {}),
       responderId: assignment.responderId,
       unitId: assignment.unitId,
+      status: input.nextStatus,
       acknowledgedAt: input.acknowledgedAt,
     });
 

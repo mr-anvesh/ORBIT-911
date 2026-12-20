@@ -755,9 +755,8 @@ describe('NotificationRouter', () => {
       code: 'PROVIDER_UNAVAILABLE',
     });
     expect(published).toHaveLength(2);
-    // Main event dedup lock must be released so SQS retry runs, while :realtime and succeeded :channel:ses stay recorded.
-    expect(dedupStore.size()).toBe(2);
-    expect(await dedupStore.tryAcquire(`${event.eventId}:realtime`)).toBe(false);
+    // Main event dedup lock must be released so SQS retry runs, while per-target :rt:* and succeeded :channel:ses stay recorded.
+    expect(dedupStore.size()).toBe(3);
     expect(await dedupStore.tryAcquire(`${event.eventId}:channel:ses`)).toBe(false);
     expect(router.getBreakerState('sns')).toBe('open');
 
@@ -766,7 +765,7 @@ describe('NotificationRouter', () => {
       code: 'PROVIDER_UNAVAILABLE',
     });
     expect(published).toHaveLength(2);
-    expect(dedupStore.size()).toBe(2);
+    expect(dedupStore.size()).toBe(3);
   });
 
   it('skips already-succeeded sns channel when retrying after ses failure', async () => {
@@ -848,7 +847,7 @@ describe('NotificationRouter', () => {
     expect(published).toHaveLength(2);
   });
 
-  it('releases event dedup key when channel-key acquisition throws so redelivery succeeds', async () => {
+  it('releases event and channel dedup keys when SET NX commits before a timeout so redelivery succeeds', async () => {
     const { client: publisher, published } = createFakePublisher();
     const { dispatcher, sent } = createFakeDispatcher();
     const baseStore = new InMemoryNotificationDedupStore();
@@ -857,7 +856,9 @@ describe('NotificationRouter', () => {
       async tryAcquire(key: string): Promise<boolean> {
         if (!failedOnce && key.endsWith(':channel:sns')) {
           failedOnce = true;
-          throw new Error('Redis timeout');
+          // Simulate Redis committing SET NX before the client timed out on the reply.
+          await baseStore.tryAcquire(key);
+          throw new Error('Redis timeout after SET NX');
         }
         return baseStore.tryAcquire(key);
       },
@@ -880,11 +881,46 @@ describe('NotificationRouter', () => {
       return;
     }
 
-    await expect(router.route(event)).rejects.toThrow('Redis timeout');
+    await expect(router.route(event)).rejects.toThrow('Redis timeout after SET NX');
     const retry = await router.route(event);
     expect(retry.status).toBe('processed');
     expect(sent.map((m) => m.channel)).toEqual(['sns', 'ses']);
     expect(published).toHaveLength(2);
+  });
+
+  it('propagates terminal cancelled status on dispatch.acknowledged and omits dispatched tracking delta', async () => {
+    const { client: publisher, published } = createFakePublisher();
+    const { dispatcher } = createFakeDispatcher();
+    const router = new NotificationRouter({
+      publisher,
+      dispatcher,
+      dedupStore: new InMemoryNotificationDedupStore(),
+      nodeEnv: 'production',
+      dryRun: false,
+    });
+
+    const baseAck = makeAllFiveEvents()[4];
+    expect(baseAck).toBeDefined();
+    if (baseAck === undefined || baseAck.eventType !== 'dispatch.acknowledged') {
+      return;
+    }
+
+    const cancelledEvent: DomainEventV1 = {
+      ...baseAck,
+      eventId: makeUuid(909),
+      payload: {
+        ...baseAck.payload,
+        status: 'cancelled',
+      },
+    };
+
+    const res = await router.route(cancelledEvent);
+    expect(res.status).toBe('processed');
+    expect(published).toHaveLength(1);
+    expect(published[0]?.event).toMatchObject({
+      type: 'assignment.delta',
+      status: 'cancelled',
+    });
   });
 });
 

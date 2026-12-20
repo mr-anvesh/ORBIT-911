@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { AssignmentStatusSchema } from '../domain/dispatch.js';
 import {
   AiClassificationSchema,
   AiSeveritySchema,
@@ -107,6 +108,7 @@ export const DispatchAcknowledgedEventV1Schema = DomainEventEnvelopeBaseSchema.e
     attemptId: AttemptIdSchema.optional(),
     responderId: ResponderIdSchema,
     unitId: UnitIdSchema,
+    status: AssignmentStatusSchema.optional(),
     acknowledgedAt: z.iso.datetime(),
   }),
 });
