@@ -48,4 +48,4 @@ k6 run \
   infra/k6/double-dispatch-race.js
 ```
 
-> **Note on combined Phase 4 gate:** To simulate a Gemini outage during `intake-surge.js`, point `enrichment-worker` at an invalid/unreachable `GEMINI_API_KEY` and verify intake p95 stays `< 500ms` while incidents transition to `manual_review_required`.
+> **Note on combined Phase 4 gate:** To simulate a Groq outage during `intake-surge.js`, point `enrichment-worker` at an invalid/unreachable `GROQ_API_KEY` and verify intake p95 stays `< 500ms` while incidents transition to `manual_review_required`.

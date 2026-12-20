@@ -115,8 +115,8 @@ function buildVapiTransientAssistant(
   const locationStr = details.location ?? 'Unknown location';
   return {
     model: {
-      provider: 'google',
-      model: 'gemini-3-flash-preview',
+      provider: 'groq',
+      model: 'llama-3.3-70b-versatile',
       messages: [
         {
           role: 'system',

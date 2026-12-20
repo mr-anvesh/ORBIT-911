@@ -62,7 +62,7 @@ flowchart TB
     ENRICH & TELEPHONY & ESCALATE & LOCSINK --> PGB
 
     subgraph External["External providers"]
-        AI["Gemini and Groq"]
+        AI["Groq"]
         MAPS["Google Maps Platform"]
         CALL["Vapi and Twilio"]
     end
@@ -139,7 +139,7 @@ Domain services mutate Postgres state and insert an `outbox_events` row inside o
 Three components wrap external HTTP calls in typed `closed -> open -> half_open` circuit breakers (default `failureThreshold = 3`, cooldown/reset `30000ms`, single half-open probe):
 
 - **`location-service`.** Wraps Google Maps Routes and Places calls (`GOOGLE_MAPS_TIMEOUT_MS`, `GOOGLE_MAPS_BREAKER_FAILURE_THRESHOLD`, `GOOGLE_MAPS_BREAKER_COOLDOWN_MS`).
-- **`enrichment-worker`.** Wraps Gemini (`gemini-2.0-flash`), Groq (`llama-3.3-70b-versatile`), and Google Maps geocoding calls. When AI providers fail or their breakers open, incidents are marked `ai_status = 'manual_review_required'`.
+- **`enrichment-worker`.** Wraps Groq (`llama-3.3-70b-versatile`) and Google Maps geocoding calls. When Groq fails or its breaker opens, incidents are marked `ai_status = 'manual_review_required'`.
 - **`telephony-worker`.** Wraps Vapi and Twilio outbound call APIs and updates Prometheus `circuit_breaker_state` gauges on transitions. Only HTTP `408`, `429`, and `5xx` statuses trip the telephony breaker.
 
 ## Observability

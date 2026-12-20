@@ -35,13 +35,11 @@ Severity rules:
 - "medium": non-life-threatening injury, property crime already occurred
 - "low": noise complaint, minor incident, informational`;
 
-const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const DEFAULT_GEMINI_MODEL = 'gemini-2.0-flash';
 const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
-export type AiProviderName = 'gemini' | 'groq';
+export type AiProviderName = 'groq';
 export type EstimatedResponseNeeded = 'immediate' | 'urgent' | 'standard';
 
 export type FetchFn = typeof globalThis.fetch;
@@ -97,20 +95,6 @@ const RawModelAnalysisSchema = z
     };
   });
 
-const GeminiResponseSchema = z.object({
-  candidates: z
-    .array(
-      z.object({
-        content: z
-          .object({
-            parts: z.array(z.object({ text: z.string().optional() })).optional(),
-          })
-          .optional(),
-      })
-    )
-    .optional(),
-});
-
 const GroqResponseSchema = z.object({
   choices: z
     .array(
@@ -159,11 +143,8 @@ export interface ClassifyEmergencyInput {
 }
 
 export interface AiClassifierOptions {
-  readonly geminiApiKey?: string;
-  readonly geminiModel?: string;
   readonly groqApiKey?: string;
   readonly groqModel?: string;
-  readonly geminiBreaker?: CircuitBreaker;
   readonly groqBreaker?: CircuitBreaker;
   readonly fetchFn?: FetchFn;
   readonly requestTimeoutMs?: number;
@@ -236,26 +217,20 @@ function manualReviewResult(failureReason: string): AiManualReviewResult {
 }
 
 /**
- * Emergency dispatch transcript classifier using Gemini as primary and Groq as fallback,
- * each protected by a circuit breaker. Never fabricates a silent mock classification.
+ * Emergency dispatch transcript classifier using Groq,
+ * protected by a circuit breaker. Never fabricates a silent mock classification.
  */
 export class AiClassifier {
-  private readonly geminiApiKey: string | undefined;
-  private readonly geminiModel: string;
   private readonly groqApiKey: string | undefined;
   private readonly groqModel: string;
-  private readonly geminiBreaker: CircuitBreaker;
   private readonly groqBreaker: CircuitBreaker;
   private readonly fetchFn: FetchFn;
   private readonly requestTimeoutMs: number;
   private readonly logger: Logger | undefined;
 
   public constructor(options: AiClassifierOptions = {}) {
-    this.geminiApiKey = options.geminiApiKey;
-    this.geminiModel = options.geminiModel ?? DEFAULT_GEMINI_MODEL;
     this.groqApiKey = options.groqApiKey;
     this.groqModel = options.groqModel ?? DEFAULT_GROQ_MODEL;
-    this.geminiBreaker = options.geminiBreaker ?? new CircuitBreaker({ name: 'gemini' });
     this.groqBreaker = options.groqBreaker ?? new CircuitBreaker({ name: 'groq' });
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -269,96 +244,29 @@ export class AiClassifier {
     }
 
     const userPrompt = buildUserPrompt(transcript, input.location);
-    const failures: string[] = [];
 
-    if (this.geminiApiKey !== undefined) {
-      try {
-        const rawText = await this.geminiBreaker.execute(() =>
-          this.callGemini(this.geminiApiKey ?? '', userPrompt)
-        );
-        const analysis = normalizeModelAnalysis(parseModelJson(rawText));
-        return {
-          aiStatus: 'completed',
-          provider: 'gemini',
-          ...analysis,
-        };
-      } catch (error) {
-        const reason = describeError(error);
-        failures.push(`gemini: ${reason}`);
-        this.logger?.warn(
-          { provider: 'gemini', reason, state: this.geminiBreaker.getState() },
-          'Gemini classification failed'
-        );
-      }
-    } else {
-      failures.push('gemini: not configured');
+    if (this.groqApiKey === undefined) {
+      return manualReviewResult('groq: not configured');
     }
 
-    if (this.groqApiKey !== undefined) {
-      try {
-        const rawText = await this.groqBreaker.execute(() =>
-          this.callGroq(this.groqApiKey ?? '', userPrompt)
-        );
-        const analysis = normalizeModelAnalysis(parseModelJson(rawText));
-        return {
-          aiStatus: 'completed',
-          provider: 'groq',
-          ...analysis,
-        };
-      } catch (error) {
-        const reason = describeError(error);
-        failures.push(`groq: ${reason}`);
-        this.logger?.warn(
-          { provider: 'groq', reason, state: this.groqBreaker.getState() },
-          'Groq classification failed'
-        );
-      }
-    } else {
-      failures.push('groq: not configured');
+    try {
+      const rawText = await this.groqBreaker.execute(() =>
+        this.callGroq(this.groqApiKey ?? '', userPrompt)
+      );
+      const analysis = normalizeModelAnalysis(parseModelJson(rawText));
+      return {
+        aiStatus: 'completed',
+        provider: 'groq',
+        ...analysis,
+      };
+    } catch (error) {
+      const reason = describeError(error);
+      this.logger?.warn(
+        { provider: 'groq', reason, state: this.groqBreaker.getState() },
+        'Groq classification failed'
+      );
+      return manualReviewResult(`groq: ${reason}`);
     }
-
-    return manualReviewResult(failures.join('; '));
-  }
-
-  private async callGemini(apiKey: string, userPrompt: string): Promise<string> {
-    const url = `${GEMINI_API_BASE}/${encodeURIComponent(this.geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const response = await this.fetchFn(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: SYSTEM_PROMPT }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: userPrompt }],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-        },
-      }),
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
-    });
-
-    if (!response.ok) {
-      const detail = await response.text();
-      throw new Error(`HTTP ${response.status}: ${detail.slice(0, 200)}`);
-    }
-
-    const parsed = GeminiResponseSchema.parse(await response.json());
-    const text = parsed.candidates?.[0]?.content?.parts
-      ?.map((part) => part.text ?? '')
-      .join('')
-      .trim();
-
-    if (text === undefined || text.length === 0) {
-      throw new Error('Gemini returned an empty response');
-    }
-
-    return text;
   }
 
   private async callGroq(apiKey: string, userPrompt: string): Promise<string> {

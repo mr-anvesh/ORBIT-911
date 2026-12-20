@@ -15,7 +15,7 @@ ORBIT 2.0 is an AI-assisted emergency dispatch platform built as a TypeScript mo
   - `realtime-gateway`: HTTP and RFC 6455 WebSocket server fanning out Redis Pub/Sub deltas to scoped rooms.
 - `backend/workers/`:
   - `outbox-relay`: claims unpublished `outbox_events` rows with `FOR UPDATE SKIP LOCKED` and publishes to SQS.
-  - `enrichment-worker`: geocodes incidents and runs Gemini and Groq AI triage with circuit breakers.
+  - `enrichment-worker`: geocodes incidents and runs Groq AI triage with a circuit breaker.
   - `telephony-worker`: places outbound Vapi or fallback Twilio dispatch calls.
   - `escalation-worker`: scans expired dispatch deadlines, reconciles `unknown` attempts, and escalates.
   - `location-sink-worker`: drains the `orbit:stream:location_ingest` stream into PostGIS tables.

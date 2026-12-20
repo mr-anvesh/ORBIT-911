@@ -339,7 +339,7 @@ describe('@orbit/observability metrics', () => {
       0.015
     );
     metrics.outboxLagSeconds.set(1.25);
-    metrics.circuitBreakerState.set({ provider: 'gemini' }, CIRCUIT_BREAKER_STATES.open);
+    metrics.circuitBreakerState.set({ provider: 'groq' }, CIRCUIT_BREAKER_STATES.open);
 
     const rendered = await metrics.renderMetrics();
 
@@ -356,7 +356,7 @@ describe('@orbit/observability metrics', () => {
     expect(rendered).toContain('outbox_lag_seconds{service="incident-service"} 1.25');
     expect(rendered).toContain('# TYPE circuit_breaker_state gauge');
     expect(rendered).toContain(
-      'circuit_breaker_state{provider="gemini",service="incident-service"} 2'
+      'circuit_breaker_state{provider="groq",service="incident-service"} 2'
     );
     expect(rendered).toContain('nodejs_version_info{');
   });

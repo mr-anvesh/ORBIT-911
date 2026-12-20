@@ -26,7 +26,6 @@ locals {
     "auth/tracking-token-secret",
     "integrations/vapi-api-key",
     "integrations/vapi-webhook-secret",
-    "integrations/gemini-api-key",
     "integrations/groq-api-key",
     "integrations/google-maps-api-key",
     "integrations/twilio-auth-token",

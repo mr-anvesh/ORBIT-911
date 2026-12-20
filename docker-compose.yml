@@ -316,8 +316,6 @@ services:
       <<: [*backend_db_env, *backend_sqs_env]
       NODE_ENV: ${NODE_ENV:-development}
       REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
       GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}

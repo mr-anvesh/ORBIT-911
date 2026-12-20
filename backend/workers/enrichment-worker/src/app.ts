@@ -50,7 +50,6 @@ export interface EnrichmentWorkerApp {
   readonly handler: ConsumeMessageHandler;
   readonly consumer: SqsLongPollConsumer | undefined;
   readonly circuitBreakers: {
-    readonly gemini: CircuitBreaker;
     readonly groq: CircuitBreaker;
     readonly googleMapsGeocoding: CircuitBreaker;
   };
@@ -83,20 +82,14 @@ export function createEnrichmentWorker(
     onStateChange: recordBreakerState,
   };
 
-  const geminiBreaker = new CircuitBreaker({ name: 'gemini', ...breakerConfig });
   const groqBreaker = new CircuitBreaker({ name: 'groq', ...breakerConfig });
   const googleMapsBreaker = new CircuitBreaker({ name: 'google_maps_geocoding', ...breakerConfig });
 
   const aiClassifier =
     options.aiClassifier ??
     new AiClassifier({
-      ...(options.config.geminiApiKey !== undefined
-        ? { geminiApiKey: options.config.geminiApiKey }
-        : {}),
-      geminiModel: options.config.geminiModel,
       ...(options.config.groqApiKey !== undefined ? { groqApiKey: options.config.groqApiKey } : {}),
       groqModel: options.config.groqModel,
-      geminiBreaker,
       groqBreaker,
       ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
       logger,
@@ -163,7 +156,6 @@ export function createEnrichmentWorker(
     handler,
     consumer,
     circuitBreakers: {
-      gemini: geminiBreaker,
       groq: groqBreaker,
       googleMapsGeocoding: googleMapsBreaker,
     },

@@ -112,13 +112,10 @@ function createFakeSqsClient(messages: FakeSqsMessage[]): {
 describe('loadEnrichmentWorkerConfig', () => {
   it('applies documented defaults and normalizes empty strings to undefined', () => {
     const config = loadEnrichmentWorkerConfig({
-      GEMINI_API_KEY: '   ',
-      GROQ_API_KEY: '',
+      GROQ_API_KEY: '   ',
       GOOGLE_MAPS_API_KEY: 'maps-key',
     });
 
-    expect(config.geminiApiKey).toBeUndefined();
-    expect(config.geminiModel).toBe('gemini-2.0-flash');
     expect(config.groqApiKey).toBeUndefined();
     expect(config.groqModel).toBe('llama-3.3-70b-versatile');
     expect(config.googleMapsApiKey).toBe('maps-key');
@@ -140,7 +137,7 @@ describe('CircuitBreaker', () => {
     let nowMs = 1_000;
     const states: string[] = [];
     const breaker = new CircuitBreaker({
-      name: 'gemini',
+      name: 'groq',
       failureThreshold: 2,
       resetTimeoutMs: 5_000,
       now: () => nowMs,
@@ -177,28 +174,24 @@ describe('CircuitBreaker', () => {
 });
 
 describe('AiClassifier', () => {
-  it('parses markdown-fenced JSON from Gemini and normalizes dispatch recommendations', async () => {
+  it('parses markdown-fenced JSON from Groq and normalizes dispatch recommendations', async () => {
     const fetchMock = vi.fn<FetchFn>().mockResolvedValueOnce(
       jsonResponse({
-        candidates: [
+        choices: [
           {
-            content: {
-              parts: [
-                {
-                  text: [
-                    '```json',
-                    JSON.stringify({
-                      classification: 'FIRE',
-                      severity: 'Critical',
-                      summary: 'Apartment structure fire with heavy smoke.',
-                      recommendedDispatch: ['fire', 'invalid_service', 'FIRE'],
-                      estimatedResponseNeeded: 'immediate',
-                      notes: 'Evacuate floor 2',
-                    }),
-                    '```',
-                  ].join('\n'),
-                },
-              ],
+            message: {
+              content: [
+                '```json',
+                JSON.stringify({
+                  classification: 'FIRE',
+                  severity: 'Critical',
+                  summary: 'Apartment structure fire with heavy smoke.',
+                  recommendedDispatch: ['fire', 'invalid_service', 'FIRE'],
+                  estimatedResponseNeeded: 'immediate',
+                  notes: 'Evacuate floor 2',
+                }),
+                '```',
+              ].join('\n'),
             },
           },
         ],
@@ -206,9 +199,8 @@ describe('AiClassifier', () => {
     );
 
     const classifier = new AiClassifier({
-      geminiApiKey: 'gemini-key',
-      geminiModel: 'gemini-2.0-flash',
       groqApiKey: 'groq-key',
+      groqModel: 'llama-3.3-70b-versatile',
       fetchFn: fetchMock,
       logger: silentLogger,
     });
@@ -220,7 +212,7 @@ describe('AiClassifier', () => {
 
     expect(result).toEqual({
       aiStatus: 'completed',
-      provider: 'gemini',
+      provider: 'groq',
       aiClassification: 'fire',
       aiSeverity: 'critical',
       aiSummary: 'Apartment structure fire with heavy smoke.',
@@ -229,75 +221,20 @@ describe('AiClassifier', () => {
       aiNotes: 'Evacuate floor 2',
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      '/models/gemini-2.0-flash:generateContent'
-    );
-  });
-
-  it('falls back to Groq when Gemini fails', async () => {
-    const fetchMock = vi
-      .fn<FetchFn>()
-      .mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
-      .mockResolvedValueOnce(
-        jsonResponse({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  classification: 'ambulance',
-                  severity: 'high',
-                  summary: 'Caller reports chest pain and shortness of breath.',
-                  recommendedDispatch: ['ambulance'],
-                  estimatedResponseNeeded: 'immediate',
-                }),
-              },
-            },
-          ],
-        })
-      );
-
-    const classifier = new AiClassifier({
-      geminiApiKey: 'gemini-key',
-      groqApiKey: 'groq-key',
-      groqModel: 'llama-3.3-70b-versatile',
-      fetchFn: fetchMock,
-      logger: silentLogger,
-    });
-
-    const result = await classifier.classify({
-      transcript: 'My father has severe chest pain and cannot breathe.',
-      location: null,
-    });
-
-    expect(result).toEqual({
-      aiStatus: 'completed',
-      provider: 'groq',
-      aiClassification: 'ambulance',
-      aiSeverity: 'high',
-      aiSummary: 'Caller reports chest pain and shortness of breath.',
-      aiRecommendedDispatch: ['ambulance'],
-      estimatedResponseNeeded: 'immediate',
-      aiNotes: '',
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       'https://api.groq.com/openai/v1/chat/completions'
     );
   });
 
-  it('returns manual_review_required when both providers fail and skips open breakers', async () => {
-    const geminiBreaker = new CircuitBreaker({ name: 'gemini', failureThreshold: 1 });
+  it('returns manual_review_required when Groq fails and skips open breaker', async () => {
     const groqBreaker = new CircuitBreaker({ name: 'groq', failureThreshold: 1 });
 
     const fetchMock = vi
       .fn<FetchFn>()
-      .mockResolvedValueOnce(new Response('gemini down', { status: 503 }))
       .mockResolvedValueOnce(new Response('groq down', { status: 502 }));
 
     const classifier = new AiClassifier({
-      geminiApiKey: 'gemini-key',
       groqApiKey: 'groq-key',
-      geminiBreaker,
       groqBreaker,
       fetchFn: fetchMock,
       logger: silentLogger,
@@ -312,10 +249,8 @@ describe('AiClassifier', () => {
     expect(first.aiClassification).toBeNull();
     expect(first.aiRecommendedDispatch).toEqual([]);
     if (first.aiStatus === 'manual_review_required') {
-      expect(first.failureReason).toContain('gemini:');
       expect(first.failureReason).toContain('groq:');
     }
-    expect(geminiBreaker.getState()).toBe('open');
     expect(groqBreaker.getState()).toBe('open');
 
     const second = await classifier.classify({
@@ -327,11 +262,11 @@ describe('AiClassifier', () => {
     if (second.aiStatus === 'manual_review_required') {
       expect(second.failureReason).toContain('circuit breaker open');
     }
-    // Both breakers are open so no additional HTTP calls are issued.
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // Breaker is open so no additional HTTP calls are issued.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('returns manual_review_required when no provider API keys are configured', async () => {
+  it('returns manual_review_required when Groq API key is not configured', async () => {
     const fetchMock = vi.fn<FetchFn>();
     const classifier = new AiClassifier({
       fetchFn: fetchMock,
@@ -347,15 +282,15 @@ describe('AiClassifier', () => {
     expect(result.aiClassification).toBeNull();
     expect(result.aiRecommendedDispatch).toEqual([]);
     if (result.aiStatus === 'manual_review_required') {
-      expect(result.failureReason).toBe('gemini: not configured; groq: not configured');
+      expect(result.failureReason).toBe('groq: not configured');
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('returns manual_review_required without calling providers when transcript is empty', async () => {
+  it('returns manual_review_required without calling Groq when transcript is empty', async () => {
     const fetchMock = vi.fn<FetchFn>();
     const classifier = new AiClassifier({
-      geminiApiKey: 'gemini-key',
+      groqApiKey: 'groq-key',
       fetchFn: fetchMock,
       logger: silentLogger,
     });
@@ -648,7 +583,7 @@ describe('PrismaEnrichmentRepository', () => {
 });
 
 describe('createEnrichmentWorker end-to-end SQS consumer', () => {
-  it('enriches incident.created with reverse geocoding + Gemini, emits outbox event, and deletes message', async () => {
+  it('enriches incident.created with reverse geocoding + Groq, emits outbox event, and deletes message', async () => {
     const repository = new InMemoryEnrichmentRepository();
     repository.seedIncident({ id: INCIDENT_ID, jurisdictionId: JURISDICTION_ID });
 
@@ -667,21 +602,17 @@ describe('createEnrichmentWorker end-to-end SQS consumer', () => {
         });
       }
       return jsonResponse({
-        candidates: [
+        choices: [
           {
-            content: {
-              parts: [
-                {
-                  text: JSON.stringify({
-                    classification: 'fire',
-                    severity: 'critical',
-                    summary: 'Active apartment fire reported.',
-                    recommendedDispatch: ['fire', 'ambulance'],
-                    estimatedResponseNeeded: 'immediate',
-                    notes: 'Smoke visible from street',
-                  }),
-                },
-              ],
+            message: {
+              content: JSON.stringify({
+                classification: 'fire',
+                severity: 'critical',
+                summary: 'Active apartment fire reported.',
+                recommendedDispatch: ['fire', 'ambulance'],
+                estimatedResponseNeeded: 'immediate',
+                notes: 'Smoke visible from street',
+              }),
             },
           },
         ],
@@ -704,7 +635,7 @@ describe('createEnrichmentWorker end-to-end SQS consumer', () => {
 
     const worker = createEnrichmentWorker({
       config: loadEnrichmentWorkerConfig({
-        GEMINI_API_KEY: 'gemini-key',
+        GROQ_API_KEY: 'groq-key',
         GOOGLE_MAPS_API_KEY: 'maps-key',
       }),
       repository,

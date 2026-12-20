@@ -10,10 +10,10 @@
 
 ## 1. Executive Summary: Why & How We Migrate
 
-Today, ORBIT runs as a Next.js monolith (`app/`, `app/api/`, `lib/`, `components/`) backed by Supabase PostgreSQL (`supabase-schema.sql`) with synchronous third-party calls (Vapi, Gemini/Groq, Mappls, Twilio) inside HTTP request lifecycles, table-wide Realtime refetches, and in-memory demo fallbacks (`memoryStore`).
+Today, ORBIT runs as a Next.js monolith (`app/`, `app/api/`, `lib/`, `components/`) backed by Supabase PostgreSQL (`supabase-schema.sql`) with synchronous third-party calls (Vapi, Groq, Mappls, Twilio) inside HTTP request lifecycles, table-wide Realtime refetches, and in-memory demo fallbacks (`memoryStore`).
 
 Migrating the legacy JavaScript codebase to separate **TypeScript-only** `frontend/` (Vite + React + TypeScript SPA) and `backend/` (Express API Gateway + gRPC microservices + workers + shared packages, all sharing strict `tsconfig.base.json`) directories allows:
-1. **Independent Scaling & Fault Isolation (Bulkheads):** High-frequency GPS ingestion (`1,000–10,000 req/s`) and slow LLM classification (`Gemini`/`Groq`) can scale and degrade independently without starving life-critical emergency intake or dispatch.
+1. **Independent Scaling & Fault Isolation (Bulkheads):** High-frequency GPS ingestion (`1,000–10,000 req/s`) and slow LLM classification (`Groq`) can scale and degrade independently without starving life-critical emergency intake or dispatch.
 2. **Strict Security Boundaries:** Moving away from direct browser-to-Supabase subscriptions (`lib/supabase-browser.js`) and unauthenticated API routes (`app/api/tickets`, `app/api/dispatch`, `app/api/mappls`) behind a zero-trust **API Gateway** with JWT/RBAC enforcement.
 3. **Distributed Correctness:** Enforcing ACID reservations, idempotency, transactional outbox messaging, and Saga orchestration so an emergency unit is never double-booked and an accepted 911 call is never dropped.
 
@@ -125,7 +125,7 @@ orbit/
     │
     └── workers/                        # Asynchronous Event Consumers (Node.js + TypeScript)
         ├── outbox-relay/               # Polls outbox_events -> publishes to Amazon SQS via SendMessageBatch
-        ├── enrichment-worker/          # Consumes incident.created -> Google Maps geocoding + Gemini/Groq AI triage
+        ├── enrichment-worker/          # Consumes incident.created -> Google Maps geocoding + Groq AI triage
         ├── telephony-worker/           # Consumes dispatch.requested -> Vapi outbound / Twilio fallback calls
         ├── escalation-worker/          # Deadline scanner for unacknowledged dispatches & unknown call reconciliation
         └── location-sink-worker/       # Drains Redis GEO/stream batches -> Postgres responder_locations & location_history
@@ -208,7 +208,7 @@ flowchart TB
     RELAY -->|SendMessageBatch| SQS
 
     subgraph AsyncWorkers["Independent Worker Pools (EKS / ECS Fargate)"]
-        ENRICH["enrichment-worker\n(Gemini / Groq / Google Maps)"]
+        ENRICH["enrichment-worker\n(Groq / Google Maps)"]
         TELEPHONY["telephony-worker\n(Vapi Outbound / Twilio)"]
         ESCALATE["escalation-worker\n(Deadlines & Reconciliation)"]
         LOCSINK["location-sink-worker\n(Batched PostGIS Writes)"]
@@ -221,7 +221,7 @@ flowchart TB
     LOCSINK --> PGB
     ENRICH & TELEPHONY & ESCALATE --> PGB
     TELEPHONY --> VAPI_OUT["Vapi / Twilio APIs"]
-    ENRICH --> EXT_AI["Gemini / Groq / Google Maps"]
+    ENRICH --> EXT_AI["Groq / Google Maps"]
     INTAKE -.->|S3 Gateway Endpoint| S3
 ```
 
@@ -229,7 +229,7 @@ flowchart TB
 
 1. **Single-Origin Edge Routing (`Amazon CloudFront` + `AWS WAF` + `ALB`):** Serve the Vite SPA from a private **Amazon S3** bucket (`/*`) and proxy `/v1/*` and `/ws/*` to an **Application Load Balancer** behind one CloudFront domain. Single-origin routing keeps `SameSite=Strict` refresh cookies (`orbit_admin_refresh`) and `orbit_admin_jwt` WebSocket upgrade cookies working across browsers. Set the ALB `idle_timeout` above the 60-second default (such as `3600` seconds) and send WebSocket ping frames every 20 to 30 seconds from `realtime-gateway` so idle connections stay open.
 2. **Container Runtime (`Amazon ECR` + `Amazon EKS` or `ECS Fargate`):** Store all service and worker images in **Amazon ECR**. Run containers on **Amazon EKS** (matching the headless DNS and Envoy mesh layout) or **Amazon ECS on Fargate with ECS Service Connect** if you prefer managed HTTP/2 gRPC service discovery and mTLS without operating Kubernetes nodes. Keep `outbox-relay` and `escalation-worker` as continuous container tasks rather than EventBridge or Lambda cron jobs so dispatch pickup stays under 1 second.
-3. **Private Subnets, NAT Gateways & VPC Endpoints:** Place microservices, workers, PgBouncer, RDS, and ElastiCache in private subnets. Attach an **S3 Gateway VPC Endpoint** (no per-GB transfer charge) for call audio and Parquet uploads, and route outbound calls to Vapi, Twilio, Gemini, Groq, and Google Maps Platform through **NAT Gateways** across Availability Zones.
+3. **Private Subnets, NAT Gateways & VPC Endpoints:** Place microservices, workers, PgBouncer, RDS, and ElastiCache in private subnets. Attach an **S3 Gateway VPC Endpoint** (no per-GB transfer charge) for call audio and Parquet uploads, and route outbound calls to Vapi, Twilio, Groq, and Google Maps Platform through **NAT Gateways** across Availability Zones.
 4. **Secrets, IAM & Observability:** Store RDS credentials, RS256 signing keys, and third-party API keys in **AWS Secrets Manager**, inject non-secret config via **SSM Parameter Store**, and grant pod permissions through **EKS Pod Identity** or **ECS Task Roles** (no static AWS keys). Forward redacted Pino logs to **Amazon CloudWatch Logs**, trigger **CloudWatch Alarms** on `orbit-dead` queue depth, and run **AWS Distro for OpenTelemetry (ADOT)** to export traces to **AWS X-Ray** and metrics to **Amazon Managed Service for Prometheus** and **Amazon Managed Grafana**.
 
 ---
@@ -384,7 +384,7 @@ Prisma migrations include raw SQL files (`prisma/migrations/*/migration.sql`) fo
 | **Responder Freshness & Seq** | `orbit:unit:state:{unitId}` (Hash) | `HSET`, `HGETALL`, `EXPIRE 60` | `location-service` | Stores `{ lat, lng, seq, observedAt, status }`; drops out-of-order GPS fixes and expires stale units automatically. |
 | **GPS Ingestion Stream** | `orbit:stream:location_ingest` | `XADD` (`MAXLEN ~ 200000`), `XREADGROUP`, `XACK` | `location-service` → `location-sink-worker` | Buffers 1,000–10,000 GPS pings/sec and flushes batched PostGIS `UPSERT`s every 1–2s. |
 | **Route & ETA Cache** | `orbit:cache:eta:{incidentId}:{unitId}` | `SETEX 15` (or invalidation on >150m move) | `location-service` | Prevents 5,000 tracking viewers from triggering 5,000 Google Maps Routes API calls. |
-| **Gateway Rate Limiting** | `orbit:rl:{scope}:{principalId}` | Lua sliding-window / token-bucket | `api-gateway` | Enforces per-IP, per-caller, and per-unit quotas before hitting backend services or Google Maps/Gemini. |
+| **Gateway Rate Limiting** | `orbit:rl:{scope}:{principalId}` | Lua sliding-window / token-bucket | `api-gateway` | Enforces per-IP, per-caller, and per-unit quotas before hitting backend services or Google Maps/Groq. |
 | **Idempotency Store** | `orbit:idem:{route}:{idempotencyKey}` | `SET NX EX 86400` | `api-gateway`, `dispatch-service` | Fast-path duplicate command detection alongside durable DB constraints. |
 | **Realtime Pub/Sub Fan-Out** | `orbit:rt:jurisdiction:{id}`, `orbit:rt:unit:{id}`, `orbit:rt:incident:{id}` | `PUBLISH`, `SUBSCRIBE` | `location-service`, `outbox-relay` → `realtime-gateway` | Broadcasts scoped state & throttled map deltas across horizontally scaled WebSocket servers. |
 
@@ -420,7 +420,7 @@ Prisma migrations include raw SQL files (`prisma/migrations/*/migration.sql`) fo
 - Replaces `app/api/vapi-webhook/route.js` and browser submission inside `components/CallButton.js`.
 - **Two-Step Call Correlation:** Before the Vite browser widget starts a Vapi call, it requests `POST /v1/intake/sessions` to obtain a server-generated `correlationId`. Both the browser transcript fallback and Vapi `end-of-call-report` carry this key.
 - **Persist-First Intake:** Within **one PostgreSQL transaction**, `intake-service` deduplicates by `(provider, provider_event_id)` and `(provider, provider_call_id)`, inserts the `incidents` row (`status = 'new'`) so dispatchers see the emergency immediately (< 100ms), and writes an `incident.created` row to `outbox_events`.
-- **Zero Synchronous AI/Geo Blocking:** Geocoding and Gemini/Groq classification move completely off the webhook critical path into `enrichment-worker`.
+- **Zero Synchronous AI/Geo Blocking:** Geocoding and Groq classification move completely off the webhook critical path into `enrichment-worker`.
 
 ### 6.4 `incident-service`
 - Replaces `app/api/tickets/route.js`, `app/api/tickets/[id]/route.js`, `/approve`, and `/reject`.
@@ -553,13 +553,13 @@ service LocationService {
      - `emergency-dispatch` (Critical — dedicated warm worker pool, `WaitTimeSeconds: 20`, strict SLA `< 1s` pickup)
      - `emergency-escalation` (Critical)
      - `incident-created` (Critical)
-     - `ai-classification` (High — isolated so Gemini/Groq latency spikes never delay dispatch)
+     - `ai-classification` (High — isolated so Groq latency spikes never delay dispatch)
      - `location-geocoding` (High)
      - `notification-send` (Normal — wired to **Amazon SNS** and **Amazon SES**)
    - Workers apply exponential backoff with jitter via `ChangeMessageVisibility`. Messages exceeding `maxReceiveCount` move via SQS `RedrivePolicy` to the `orbit-dead` DLQ, triggering **CloudWatch Alarms** to PagerDuty or Slack via **Amazon SNS**. Use **ElasticMQ** locally in `docker-compose.yml`.
 4. **Circuit Breakers & Graceful Degradation:**
-   - Wrap Gemini, Groq, Google Maps, Vapi, and Twilio clients in **Circuit Breakers** (`opossum` or custom state machine: Closed → Open → Half-Open).
-   - If Gemini and Groq both trip Open, `enrichment-worker` marks `ai_status = 'manual_review_required'` (never silently faking a mock classification in production!) so dispatchers can still triage and dispatch manually.
+   - Wrap Groq, Google Maps, Vapi, and Twilio clients in **Circuit Breakers** (`opossum` or custom state machine: Closed → Open → Half-Open).
+   - If Groq trips Open, `enrichment-worker` marks `ai_status = 'manual_review_required'` (never silently faking a mock classification in production!) so dispatchers can still triage and dispatch manually.
    - If Google Maps trips Open, `dispatch-service` falls back to PostGIS straight-line (`ST_Distance`) shortlist ranking and flags ETA as approximate.
 5. **Connection Pooling & Backpressure:**
    - All Postgres-backed Express services connect through **PgBouncer (transaction pooling mode)** so 100+ microservice pods don't exhaust Postgres `max_connections`.
@@ -585,7 +585,7 @@ service LocationService {
 | `app/api/tickets/**` | `backend/services/incident-service/` — Enforce RBAC/jurisdiction checks, OCC `version`, cursor pagination, explicit command endpoints instead of unrestricted `PATCH`. |
 | `app/api/dispatch/[ticketId]/route.js`, `lib/dispatch.js`, `lib/twilio.js` | `backend/services/dispatch-service/` + `backend/workers/telephony-worker/` — Atomic PostGIS/Postgres unit locking, Saga state tracking, per-attempt audit rows. |
 | `app/api/responders/route.js`, `app/api/mappls/route.js`, `lib/mappls.js` | `backend/services/location-service/` + `backend/workers/location-sink-worker/` — Redis GEO ingestion + cached **Google Maps Platform** (Geocoding, Routes, Places) proxy with rate limits. |
-| `lib/gemini.js` | `backend/workers/enrichment-worker/` — Circuit-broken Gemini/Groq adapter; remove silent mock fallback in production mode. |
+| `lib/gemini.js` | `backend/workers/enrichment-worker/` — Circuit-broken Groq adapter; remove silent mock fallback in production mode. |
 | `package.json` (`mcp*` scripts) | Remove orphaned `mcp*` scripts referencing deleted `mcp-server/` directory. |
 
 ### 8.1 Mappls → Google Maps Platform Migration Details
@@ -610,7 +610,7 @@ Avoid a "big-bang" rewrite. Migrate incrementally behind the new Express API Gat
 - Build `backend/gateway` (Express REST-to-gRPC translator) and `auth-service` (gRPC `AuthService` with JWT + bcrypt + RBAC).
 
 ### Phase 2: Extract High-Risk & High-Throughput Paths
-- Extract `intake-service` + `outbox-relay` + `enrichment-worker` backed by **Amazon SQS** (decouples Vapi webhooks from Gemini/Google Maps latency and removes `memoryStore`).
+- Extract `intake-service` + `outbox-relay` + `enrichment-worker` backed by **Amazon SQS** (decouples Vapi webhooks from Groq/Google Maps latency and removes `memoryStore`).
 - Extract `location-service` + `location-sink-worker` + **ElastiCache** Redis GEO (absorbs 1,000–10,000 GPS pings/sec off RDS PostgreSQL).
 - Stand up `realtime-gateway` behind **CloudFront + ALB (`idle_timeout = 3600s`)** backed by ElastiCache Pub/Sub to replace direct browser Supabase Realtime.
 
@@ -622,4 +622,4 @@ Avoid a "big-bang" rewrite. Migrate incrementally behind the new Express API Gat
 ### Phase 4: Scale Validation & Production Gates (1M Readiness)
 - **Concurrency Tests:** Simulate 2 dispatchers approving/dispatching the same unit simultaneously → assert 1 reservation, 1 conflict, zero double-calls.
 - **Idempotency & Crash Recovery:** Replay Vapi webhooks 10× and kill `telephony-worker` mid-flight → assert 1 incident and reconciled `UNKNOWN` attempt.
-- **Load & Surge Benchmarks (k6):** Run 10,000 GPS writes/sec + 5,000 tracking WS connections + 500 intake calls/min + simulated Gemini outage; verify dispatch pickup stays `< 1s p95` and intake `< 500ms p95`.
+- **Load & Surge Benchmarks (k6):** Run 10,000 GPS writes/sec + 5,000 tracking WS connections + 500 intake calls/min + simulated Groq outage; verify dispatch pickup stays `< 1s p95` and intake `< 500ms p95`.

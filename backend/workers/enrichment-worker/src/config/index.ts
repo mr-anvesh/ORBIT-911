@@ -26,8 +26,6 @@ const optionalHttpUrl = z.preprocess(
 
 const EnrichmentWorkerEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  GEMINI_API_KEY: optionalNonEmptyString,
-  GEMINI_MODEL: z.string().trim().min(1).default('gemini-2.0-flash'),
   GROQ_API_KEY: optionalNonEmptyString,
   GROQ_MODEL: z.string().trim().min(1).default('llama-3.3-70b-versatile'),
   GOOGLE_MAPS_API_KEY: optionalNonEmptyString,
@@ -40,8 +38,6 @@ const EnrichmentWorkerEnvSchema = z.object({
 
 export interface EnrichmentWorkerConfig {
   readonly nodeEnv: 'development' | 'test' | 'production';
-  readonly geminiApiKey: string | undefined;
-  readonly geminiModel: string;
   readonly groqApiKey: string | undefined;
   readonly groqModel: string;
   readonly googleMapsApiKey: string | undefined;
@@ -61,8 +57,6 @@ export function loadEnrichmentWorkerConfig(
   const parsed = EnrichmentWorkerEnvSchema.parse(env);
   return Object.freeze({
     nodeEnv: parsed.NODE_ENV,
-    geminiApiKey: parsed.GEMINI_API_KEY,
-    geminiModel: parsed.GEMINI_MODEL,
     groqApiKey: parsed.GROQ_API_KEY,
     groqModel: parsed.GROQ_MODEL,
     googleMapsApiKey: parsed.GOOGLE_MAPS_API_KEY,

@@ -85,7 +85,7 @@ flowchart TB
     ENRICH & TELEPHONY & ESCALATE --> PGB
 
     subgraph External["External Providers with Circuit Breakers (via NAT Gateways)"]
-        EXT_AI["Gemini and Groq\nFallback: manual_review_required"]
+        EXT_AI["Groq\nFallback: manual_review_required"]
         EXT_MAPS["Google Maps Platform\nRoutes, Geocoding, Places"]
         EXT_CALL["Vapi Outbound and Twilio"]
     end
@@ -129,7 +129,7 @@ flowchart TB
 ## Async workers and reliability controls
 
 - **Transactional outbox.** `outbox-relay` claims pending `outbox_events` rows using `FOR UPDATE SKIP LOCKED` with expiring leases, maps `eventType` to the target SQS queue URL, and publishes via `SendMessageBatch` before marking rows published.
-- **AI and geocoding isolation.** `enrichment-worker` long-polls `incident-created`, `ai-classification`, and `location-geocoding` SQS queues and marks `ai_status = 'manual_review_required'` when circuit breakers open on both Gemini and Groq.
+- **AI and geocoding isolation.** `enrichment-worker` long-polls `incident-created`, `ai-classification`, and `location-geocoding` SQS queues and marks `ai_status = 'manual_review_required'` when the Groq circuit breaker opens.
 - **Dispatch execution and reconciliation.** `telephony-worker` long-polls `emergency-dispatch`, places outbound Vapi or fallback Twilio calls, and marks post-send timeouts as `UNKNOWN`, while `escalation-worker` scans expired deadlines, reconciles `UNKNOWN` attempts, and releases or reassigns reservations.
 - **Batched telemetry sink.** `location-sink-worker` drains `orbit:stream:location_ingest` from ElastiCache in batches to bulk upsert `responder_locations` and partitioned `location_history`.
 - **Observability.** Shared packages propagate `x-correlation-id` and W3C `traceparent`, redact PII in Pino logs shipped to CloudWatch Logs, export traces and metrics via ADOT, and alert PagerDuty or Slack via CloudWatch Alarms and Amazon SNS when messages enter `orbit-dead`.
