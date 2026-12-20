@@ -2,7 +2,7 @@ import { Router, type RequestHandler } from 'express';
 import type { AuthController } from '../../controllers/auth-controller.js';
 import type { DomainController } from '../../controllers/domain-controller.js';
 import { createAuthRoutes } from './auth.js';
-import { createDispatchRoutes } from './dispatch.js';
+import { createDispatchAssignmentRoutes, createDispatchRoutes } from './dispatch.js';
 import { createIncidentRoutes } from './incidents.js';
 import { createIntakeRoutes } from './intake.js';
 import { createMapsRoutes } from './maps.js';
@@ -39,6 +39,13 @@ export function createV1Router(deps: V1RoutesDeps): Router {
   router.use(
     '/incidents',
     createDispatchRoutes({
+      controller: deps.domainController,
+      requireCookieAuth: deps.requireCookieAuth,
+    })
+  );
+  router.use(
+    '/dispatch',
+    createDispatchAssignmentRoutes({
       controller: deps.domainController,
       requireCookieAuth: deps.requireCookieAuth,
     })

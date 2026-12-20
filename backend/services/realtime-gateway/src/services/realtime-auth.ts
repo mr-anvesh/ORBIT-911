@@ -1,14 +1,16 @@
 import type { IncomingMessage } from 'node:http';
-import { decodeProtectedHeader, errors as joseErrors, jwtVerify } from 'jose';
+import { decodeJwt, decodeProtectedHeader, errors as joseErrors, jwtVerify } from 'jose';
 import { DEFAULT_ADMIN_JWT_COOKIE_NAME, type JwksVerifier } from '@orbit/auth-middleware';
 import {
   IncidentIdSchema,
+  JurisdictionIdSchema,
   TrackingTokenClaimsSchema,
   UnitIdSchema,
   isDomainError,
   type AdminJwtClaims,
   type DomainErrorCode,
   type IncidentId,
+  type JurisdictionId,
   type TrackingTokenClaims,
   type UnitId,
   type UserRole,
@@ -39,6 +41,7 @@ export type AuthenticatedWsSession =
       readonly room: RoomKey;
       readonly claims: TrackingTokenClaims;
       readonly incidentId: IncidentId;
+      readonly jurisdictionId?: JurisdictionId;
       readonly subjectId: string;
     };
 
@@ -53,6 +56,7 @@ export type RealtimeAuthResult =
   { readonly ok: true; readonly session: AuthenticatedWsSession } | RealtimeAuthFailure;
 
 export interface RealtimeAuthServiceOptions {
+  readonly nodeEnv?: 'development' | 'test' | 'production';
   readonly allowedOrigins: readonly string[];
   readonly adminJwtVerifier?: Pick<JwksVerifier, 'verifyAdminJwt'>;
   readonly trackingTokenVerifier?: Pick<JwksVerifier, 'verifyTrackingToken'>;
@@ -64,6 +68,57 @@ export interface RealtimeAuthServiceOptions {
     claims: AdminJwtClaims,
     requestedUnitId: string | undefined
   ) => Promise<UnitId | undefined> | UnitId | undefined;
+}
+
+function readOptionalHeaderUnitId(
+  req: IncomingMessage
+): { readonly ok: true; readonly unitId: UnitId | undefined } | RealtimeAuthFailure {
+  const raw = req.headers['x-orbit-unit-id'];
+  if (raw === undefined) {
+    return { ok: true, unitId: undefined };
+  }
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'FORBIDDEN',
+      message: 'Invalid x-orbit-unit-id header',
+    };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, unitId: undefined };
+  }
+  const parsed = UnitIdSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'FORBIDDEN',
+      message: 'Invalid x-orbit-unit-id header',
+    };
+  }
+  return { ok: true, unitId: parsed.data };
+}
+
+function readOptionalJwtUnitId(
+  claims: AdminJwtClaims
+): { readonly ok: true; readonly unitId: UnitId | undefined } | RealtimeAuthFailure {
+  const descriptor = Object.getOwnPropertyDescriptor(claims, 'unitId');
+  const raw: unknown = descriptor?.value;
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, unitId: undefined };
+  }
+  const parsed = UnitIdSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'FORBIDDEN',
+      message: 'Invalid unitId claim in responder JWT',
+    };
+  }
+  return { ok: true, unitId: parsed.data };
 }
 
 function decodeCookieValue(rawValue: string): string {
@@ -106,6 +161,7 @@ function extractCookieToken(req: IncomingMessage, cookieName: string): string | 
  * verification for `/ws/track/:incidentId`.
  */
 export class RealtimeAuthService {
+  private readonly nodeEnv: 'development' | 'test' | 'production';
   private readonly allowedOriginSet: ReadonlySet<string>;
   private readonly adminJwtVerifier: Pick<JwksVerifier, 'verifyAdminJwt'> | undefined;
   private readonly trackingTokenVerifier: Pick<JwksVerifier, 'verifyTrackingToken'> | undefined;
@@ -133,6 +189,8 @@ export class RealtimeAuthService {
       throw new Error('RealtimeAuthService requires at least one valid allowed origin');
     }
 
+    this.nodeEnv =
+      options.nodeEnv ?? (process.env['NODE_ENV'] === 'production' ? 'production' : 'development');
     this.allowedOriginSet = normalizedOrigins;
     this.adminJwtVerifier = options.adminJwtVerifier;
     this.trackingTokenVerifier = options.trackingTokenVerifier;
@@ -269,14 +327,117 @@ export class RealtimeAuthService {
       };
     }
 
+    const headerUnitResult = readOptionalHeaderUnitId(req);
+    if (!headerUnitResult.ok) {
+      return headerUnitResult;
+    }
+    const jwtUnitResult = readOptionalJwtUnitId(verified.claims);
+    if (!jwtUnitResult.ok) {
+      return jwtUnitResult;
+    }
+
+    let parsedRequestedUnitId: UnitId | undefined;
+    if (requestedUnitId !== undefined) {
+      const parsed = UnitIdSchema.safeParse(requestedUnitId);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'Invalid unitId for /ws/responder',
+        };
+      }
+      parsedRequestedUnitId = parsed.data;
+    }
+
+    const headerUnitId = headerUnitResult.unitId;
+    const jwtUnitId = jwtUnitResult.unitId;
+
+    if (headerUnitId !== undefined && jwtUnitId !== undefined && headerUnitId !== jwtUnitId) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'x-orbit-unit-id header does not match authenticated responder unit',
+      };
+    }
+
+    if (
+      parsedRequestedUnitId !== undefined &&
+      jwtUnitId !== undefined &&
+      parsedRequestedUnitId !== jwtUnitId
+    ) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Requested unitId does not match authenticated responder unit',
+      };
+    }
+
+    if (
+      parsedRequestedUnitId !== undefined &&
+      headerUnitId !== undefined &&
+      parsedRequestedUnitId !== headerUnitId
+    ) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Requested unitId does not match x-orbit-unit-id header',
+      };
+    }
+
     let unitId: UnitId | undefined;
     if (this.resolveResponderUnitId !== undefined) {
-      unitId = await this.resolveResponderUnitId(verified.claims, requestedUnitId);
-    } else if (requestedUnitId !== undefined) {
-      const parsed = UnitIdSchema.safeParse(requestedUnitId);
-      if (parsed.success) {
-        unitId = parsed.data;
+      const resolved = await this.resolveResponderUnitId(
+        verified.claims,
+        parsedRequestedUnitId ?? jwtUnitId ?? headerUnitId
+      );
+      if (resolved === undefined) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'Missing or unauthorized unitId for /ws/responder',
+        };
       }
+      if (parsedRequestedUnitId !== undefined && parsedRequestedUnitId !== resolved) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'Requested unitId does not match authenticated responder unit',
+        };
+      }
+      if (jwtUnitId !== undefined && jwtUnitId !== resolved) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'Authenticated responder unit claim does not match resolved unit',
+        };
+      }
+      if (headerUnitId !== undefined && headerUnitId !== resolved) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: 'x-orbit-unit-id header does not match resolved responder unit',
+        };
+      }
+      unitId = resolved;
+    } else if (jwtUnitId !== undefined) {
+      unitId = jwtUnitId;
+    } else if (this.nodeEnv === 'production') {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Responder unit ownership resolver is required in production',
+      };
+    } else {
+      unitId = parsedRequestedUnitId ?? headerUnitId;
     }
 
     if (unitId === undefined) {
@@ -338,6 +499,7 @@ export class RealtimeAuthService {
     }
 
     let claims: TrackingTokenClaims;
+    let jurisdictionId: JurisdictionId | undefined;
     if (tokenAlg === 'RS256') {
       if (this.trackingTokenVerifier === undefined) {
         return {
@@ -365,6 +527,29 @@ export class RealtimeAuthService {
           message: 'Invalid tracking token',
         };
       }
+
+      let rawPayload: Record<string, unknown>;
+      try {
+        rawPayload = decodeJwt(token);
+      } catch {
+        return {
+          ok: false,
+          statusCode: 401,
+          code: 'UNAUTHORIZED',
+          message: 'Invalid tracking token',
+        };
+      }
+
+      const parsedJurisdiction = JurisdictionIdSchema.safeParse(rawPayload['jurisdictionId']);
+      if (!parsedJurisdiction.success) {
+        return {
+          ok: false,
+          statusCode: 401,
+          code: 'UNAUTHORIZED',
+          message: 'RS256 tracking token is missing valid jurisdictionId',
+        };
+      }
+      jurisdictionId = parsedJurisdiction.data;
     } else {
       if (this.trackingSecretBytes === undefined) {
         return {
@@ -408,6 +593,15 @@ export class RealtimeAuthService {
         };
       }
       claims = parsedClaims.data;
+
+      const parsedJurisdiction = JurisdictionIdSchema.safeParse(
+        typeof payload === 'object' && payload !== null
+          ? Object.getOwnPropertyDescriptor(payload, 'jurisdictionId')?.value
+          : undefined
+      );
+      if (parsedJurisdiction.success) {
+        jurisdictionId = parsedJurisdiction.data;
+      }
     }
 
     if (claims.incidentId !== parsedIncidentId.data) {
@@ -426,6 +620,7 @@ export class RealtimeAuthService {
         room: trackingRoom(claims.incidentId),
         claims,
         incidentId: claims.incidentId,
+        ...(jurisdictionId !== undefined ? { jurisdictionId } : {}),
         subjectId: claims.sub,
       },
     };

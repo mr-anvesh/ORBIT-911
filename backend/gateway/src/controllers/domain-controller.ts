@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireRequestAuth, type JwksVerifier } from '@orbit/auth-middleware';
 import {
   ApproveIncidentRequestSchema,
+  AssignmentIdSchema,
   CallerLocationSchema,
   ComputeRouteEtaRequestSchema,
   CorrelationIdSchema,
@@ -18,7 +19,9 @@ import {
   ResolveIncidentRequestSchema,
   SetResponderDutyRequestSchema,
   TriggerDispatchRequestSchema,
+  UnitIdSchema,
   VapiWebhookBodySchema,
+  parseAssignmentId,
   parseIdempotencyKey,
   parseIncidentId,
   parseUnitId,
@@ -33,6 +36,20 @@ import { buildGrpcContextFromRequest } from './context.js';
 export const IncidentIdParamSchema = z.object({
   id: IncidentIdSchema,
 });
+
+export const AssignmentIdParamSchema = z.object({
+  assignmentId: AssignmentIdSchema,
+});
+
+export const AcknowledgeAssignmentBodySchema = z
+  .object({
+    unitId: UnitIdSchema.optional(),
+    status: z.enum(['acknowledged', 'en_route', 'completed', 'cancelled']).optional(),
+    accepted: z.boolean().optional(),
+    acknowledgedAt: z.iso.datetime().optional(),
+    notes: z.string().max(1000).optional(),
+  })
+  .default({});
 
 export const TrackingTicketParamSchema = z.object({
   ticketId: IncidentIdSchema,
@@ -68,6 +85,7 @@ export interface DomainController {
   readonly rejectIncident: RequestHandler;
   readonly resolveIncident: RequestHandler;
   readonly triggerDispatch: RequestHandler;
+  readonly acknowledgeAssignment: RequestHandler;
   readonly ingestLocation: RequestHandler;
   readonly setResponderDuty: RequestHandler;
   readonly getActiveAssignment: RequestHandler;
@@ -106,8 +124,18 @@ function extractAdminCookieToken(req: Request): string | undefined {
   return undefined;
 }
 
-function verifyWebhookSecret(req: Request, expectedSecret: string | undefined): void {
+function verifyWebhookSecret(
+  req: Request,
+  expectedSecret: string | undefined,
+  nodeEnv: GatewayConfig['nodeEnv']
+): void {
   if (expectedSecret === undefined) {
+    if (nodeEnv === 'production') {
+      throw new DomainError({
+        code: 'UNAUTHORIZED',
+        message: 'Webhook secret is not configured in production',
+      });
+    }
     return;
   }
 
@@ -182,7 +210,7 @@ export function createDomainController(
     },
 
     async ingestVapiWebhook(req: Request, res: Response): Promise<void> {
-      verifyWebhookSecret(req, config.vapiWebhookSecret);
+      verifyWebhookSecret(req, config.vapiWebhookSecret, config.nodeEnv);
       const body = getValidatedBody(req, VapiWebhookBodySchema);
       const rawBody = JSON.stringify(req.body);
       const response = await gatewayService.ingestVapiWebhook(
@@ -269,6 +297,32 @@ export function createDomainController(
         {
           ...body,
           idempotencyKey,
+        },
+        caller,
+        buildGrpcContextFromRequest(req)
+      );
+      res.status(200).json(response);
+    },
+
+    async acknowledgeAssignment(req: Request, res: Response): Promise<void> {
+      const caller = requireRequestAuth(req);
+      const params = getValidatedParams(req, AssignmentIdParamSchema);
+      const body = getValidatedBody(req, AcknowledgeAssignmentBodySchema);
+      const headerUnitId = req.get('x-unit-id')?.trim();
+      const unitId =
+        body.unitId ??
+        (headerUnitId !== undefined && headerUnitId.length > 0
+          ? parseUnitId(headerUnitId)
+          : parseUnitId(caller.sub));
+      const status = body.status ?? (body.accepted === false ? 'cancelled' : 'acknowledged');
+      const acknowledgedAt = body.acknowledgedAt ?? new Date().toISOString();
+
+      const response = await gatewayService.acknowledgeAssignment(
+        {
+          assignmentId: parseAssignmentId(params.assignmentId),
+          unitId,
+          status,
+          acknowledgedAt,
         },
         caller,
         buildGrpcContextFromRequest(req)

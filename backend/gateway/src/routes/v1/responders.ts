@@ -1,8 +1,12 @@
 import { Router, type RequestHandler } from 'express';
 import { requireRole } from '@orbit/auth-middleware';
 import { IngestLocationRequestSchema, SetResponderDutyRequestSchema } from '@orbit/contracts';
-import type { DomainController } from '../../controllers/domain-controller.js';
-import { validateBody } from '../../middleware/validate.js';
+import {
+  AcknowledgeAssignmentBodySchema,
+  AssignmentIdParamSchema,
+  type DomainController,
+} from '../../controllers/domain-controller.js';
+import { validateBody, validateParams } from '../../middleware/validate.js';
 
 export interface ResponderRoutesDeps {
   readonly controller: DomainController;
@@ -37,6 +41,15 @@ export function createResponderRoutes(deps: ResponderRoutesDeps): Router {
     deps.requireCookieAuth,
     requireResponder,
     deps.controller.getActiveAssignment
+  );
+
+  router.post(
+    '/me/assignments/:assignmentId/ack',
+    deps.requireCookieAuth,
+    requireResponder,
+    validateParams(AssignmentIdParamSchema),
+    validateBody(AcknowledgeAssignmentBodySchema),
+    deps.controller.acknowledgeAssignment
   );
 
   return router;

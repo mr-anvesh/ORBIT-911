@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createJwksVerifier } from '@orbit/auth-middleware';
+import { createGrpcClaimsMetadata, createJwksVerifier } from '@orbit/auth-middleware';
 import { parseIncidentId, parseJurisdictionId, parseUserId } from '@orbit/contracts';
 import { createLogger } from '@orbit/observability';
 import {
@@ -305,12 +305,73 @@ describe('@orbit/auth-service gRPC microservice', () => {
     });
   });
 
-  it('IssueTrackingToken and VerifyTrackingToken enforce incidentId scope', async () => {
-    const issued = await unaryCall(authClient.issueTrackingToken.bind(authClient), {
-      incidentId: INCIDENT_ID,
-      jurisdictionId: JURISDICTION_ID,
-      ttlSeconds: 1800,
+  it('IssueTrackingToken and VerifyTrackingToken enforce auth claims, jurisdiction match, and incidentId scope', async () => {
+    const validIssuerMetadata = createGrpcClaimsMetadata(
+      {
+        userId: USER_ID,
+        userRole: 'dispatcher',
+        jurisdictionId: JURISDICTION_ID,
+      },
+      'corr-issue-tracking-001'
+    );
+
+    // Unauthenticated caller -> UNAUTHENTICATED
+    await expect(
+      unaryCall(authClient.issueTrackingToken.bind(authClient), {
+        incidentId: INCIDENT_ID,
+        jurisdictionId: JURISDICTION_ID,
+        ttlSeconds: 1800,
+      })
+    ).rejects.toMatchObject({
+      code: GrpcStatus.UNAUTHENTICATED,
     });
+
+    // Responder role -> PERMISSION_DENIED
+    await expect(
+      unaryCall(
+        authClient.issueTrackingToken.bind(authClient),
+        {
+          incidentId: INCIDENT_ID,
+          jurisdictionId: JURISDICTION_ID,
+          ttlSeconds: 1800,
+        },
+        createGrpcClaimsMetadata(
+          {
+            userId: USER_ID,
+            userRole: 'responder',
+            jurisdictionId: JURISDICTION_ID,
+          },
+          'corr-issue-tracking-responder'
+        )
+      )
+    ).rejects.toMatchObject({
+      code: GrpcStatus.PERMISSION_DENIED,
+    });
+
+    // Jurisdiction mismatch -> PERMISSION_DENIED
+    await expect(
+      unaryCall(
+        authClient.issueTrackingToken.bind(authClient),
+        {
+          incidentId: INCIDENT_ID,
+          jurisdictionId: parseJurisdictionId('99999999-9999-4999-8999-999999999999'),
+          ttlSeconds: 1800,
+        },
+        validIssuerMetadata
+      )
+    ).rejects.toMatchObject({
+      code: GrpcStatus.PERMISSION_DENIED,
+    });
+
+    const issued = await unaryCall(
+      authClient.issueTrackingToken.bind(authClient),
+      {
+        incidentId: INCIDENT_ID,
+        jurisdictionId: JURISDICTION_ID,
+        ttlSeconds: 1800,
+      },
+      validIssuerMetadata
+    );
 
     expect(issued.trackingToken.split('.')).toHaveLength(3);
     expect(issued.expiresAtUnixMs).toBeGreaterThan(currentNowMs);
