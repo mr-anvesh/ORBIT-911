@@ -293,7 +293,10 @@ export class InMemoryDispatchRepository implements DispatchRepository {
       return { status: 'not_found' };
     }
 
-    if (assignment.responderId !== input.responderId || assignment.unitId !== input.unitId) {
+    if (
+      assignment.responderId !== input.responderId ||
+      (String(input.unitId) !== String(input.responderId) && assignment.unitId !== input.unitId)
+    ) {
       return { status: 'forbidden' };
     }
 

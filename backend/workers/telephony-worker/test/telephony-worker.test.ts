@@ -563,4 +563,101 @@ describe('CallDispatcher', () => {
     expect(deletedHandles).toEqual(['rh-1', 'rh-2']);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('does not reclaim failed or no_response attempts when parent assignment is cancelled or released', async () => {
+    for (const attemptStatus of ['failed', 'no_response'] as const) {
+      for (const assignmentState of [
+        { status: 'cancelled', releasedAt: null },
+        { status: 'calling', releasedAt: new Date() },
+      ]) {
+        const repository = new InMemoryTelephonyRepository();
+        const { event, attempt } = createDispatchEvent();
+        repository.seedAssignment({
+          id: attempt.assignmentId,
+          status: assignmentState.status,
+          releasedAt: assignmentState.releasedAt,
+        });
+        repository.seedAttempt({ ...attempt, status: attemptStatus });
+
+        const fetchMock = vi.fn<FetchFn>(async () => jsonResponse({ id: 'should-not-call' }, 201));
+        const worker = createTelephonyWorker({
+          config: createBaseConfig(),
+          repository,
+          logger: createSilentLogger(),
+          fetchFn: fetchMock,
+        });
+
+        const result = await worker.dispatcher.dispatch(event);
+        expect(result).toEqual({
+          outcome: 'skipped',
+          attemptId: attempt.id,
+          status: attemptStatus,
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        const stored = await repository.findAttemptById(attempt.id);
+        expect(stored?.status).toBe(attemptStatus);
+      }
+    }
+
+    // Verify PrismaTelephonyRepository filters on active parent assignment in updateMany
+    const { attempt } = createDispatchEvent();
+    const state = {
+      id: attempt.id,
+      assignmentId: attempt.assignmentId,
+      provider: attempt.provider,
+      providerCallId: null as string | null,
+      targetPhone: attempt.targetPhone,
+      idempotencyKey: attempt.idempotencyKey,
+      status: 'failed',
+      deadlineAt: attempt.deadlineAt,
+      errorMessage: 'previous error' as string | null,
+      createdAt: attempt.updatedAt,
+      updatedAt: attempt.updatedAt,
+    };
+    const assignment = {
+      status: 'cancelled',
+      releasedAt: new Date() as Date | null,
+    };
+    let capturedWhere: Record<string, unknown> | undefined;
+
+    const prismaStub = {
+      dispatchAttempt: {
+        findUnique: async () => ({ ...state }),
+        updateMany: async (args: {
+          where: {
+            id: string;
+            idempotencyKey: string;
+            status: { notIn: string[] };
+            assignment: { releasedAt: null; status: { not: string } };
+          };
+          data: { status: string; errorMessage: string | null };
+        }) => {
+          capturedWhere = args.where;
+          const assignmentActive =
+            assignment.releasedAt === args.where.assignment.releasedAt &&
+            assignment.status !== args.where.assignment.status.not;
+          if (
+            assignmentActive &&
+            args.where.id === state.id &&
+            args.where.idempotencyKey === state.idempotencyKey &&
+            !args.where.status.notIn.includes(state.status)
+          ) {
+            state.status = args.data.status;
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      },
+    } as unknown as PrismaClient;
+
+    const prismaRepo = new PrismaTelephonyRepository(prismaStub);
+    const claimResult = await prismaRepo.claimAttemptForCalling(attempt.id, attempt.idempotencyKey);
+    expect(claimResult.claimed).toBe(false);
+    expect(claimResult.attempt.status).toBe('failed');
+    expect(capturedWhere?.['assignment']).toEqual({
+      releasedAt: null,
+      status: { not: 'cancelled' },
+    });
+  });
 });

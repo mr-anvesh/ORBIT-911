@@ -29,6 +29,7 @@ const EscalationWorkerEnvSchema = z.object({
   SQS_REGION: z.string().trim().min(1).default('us-east-1'),
   SQS_ENDPOINT: optionalHttpUrl,
   SQS_BASE_QUEUE_URL: optionalHttpUrl,
+  NOTIFICATION_QUEUE_URL: optionalHttpUrl,
   DATABASE_URL: optionalNonEmptyString,
 });
 
@@ -40,6 +41,7 @@ export interface EscalationWorkerConfig {
   readonly sqsRegion: string;
   readonly sqsEndpoint: string | undefined;
   readonly sqsBaseQueueUrl: string | undefined;
+  readonly notificationQueueUrl: string | undefined;
   readonly databaseUrl: string | undefined;
 }
 
@@ -58,6 +60,7 @@ export function loadEscalationWorkerConfig(
     sqsRegion: parsed.SQS_REGION,
     sqsEndpoint: parsed.SQS_ENDPOINT,
     sqsBaseQueueUrl: parsed.SQS_BASE_QUEUE_URL,
+    notificationQueueUrl: parsed.NOTIFICATION_QUEUE_URL,
     databaseUrl: parsed.DATABASE_URL,
   });
 }

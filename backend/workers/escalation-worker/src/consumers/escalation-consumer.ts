@@ -6,12 +6,23 @@ import {
   type VisibilityBackoffConfig,
 } from '@orbit/messaging';
 import { withCorrelationContext, type Logger } from '@orbit/observability';
-import { DispatchEscalationRequestedEventV1Schema } from '../utils/escalation-event.js';
+import {
+  DispatchEscalationRequestedEventV1Schema,
+  type DispatchEscalationRequestedEventV1,
+} from '../utils/escalation-event.js';
+import type { EscalationNotificationPublisher } from './escalation-publisher.js';
+
+export type EscalationConsumerHook = (
+  event: DispatchEscalationRequestedEventV1,
+  context: ConsumedMessageContext
+) => Promise<void> | void;
 
 export interface CreateEscalationConsumerOptions {
   readonly client: SqsConsumerClient;
   readonly queueUrl: string;
   readonly logger: Logger;
+  readonly notificationPublisher?: EscalationNotificationPublisher;
+  readonly onEscalation?: EscalationConsumerHook;
   readonly waitTimeSeconds?: number;
   readonly maxNumberOfMessages?: number;
   readonly visibilityTimeoutSeconds?: number;
@@ -20,13 +31,13 @@ export interface CreateEscalationConsumerOptions {
 
 /**
  * Creates the SQS long-poll consumer for the `emergency-escalation` queue,
- * validating `DispatchEscalationRequestedEventV1` payloads and emitting structured
- * escalation notifications.
+ * validating `DispatchEscalationRequestedEventV1` payloads, forwarding alerts
+ * to an optional notification publisher/hook, and emitting structured logs.
  */
 export function createEscalationConsumer(
   options: CreateEscalationConsumerOptions
 ): SqsLongPollConsumer {
-  const { client, queueUrl, logger } = options;
+  const { client, queueUrl, logger, notificationPublisher, onEscalation } = options;
 
   return new SqsLongPollConsumer({
     client,
@@ -55,6 +66,17 @@ export function createEscalationConsumer(
       }
 
       const event = parsed.data;
+      if (notificationPublisher !== undefined) {
+        await notificationPublisher.publishNotification(event, {
+          correlationId: context.correlationId,
+          ...(context.traceparent !== undefined ? { traceparent: context.traceparent } : {}),
+        });
+      }
+
+      if (onEscalation !== undefined) {
+        await onEscalation(event, context);
+      }
+
       const logFields = {
         messageId: context.messageId,
         eventId: event.eventId,
@@ -70,6 +92,7 @@ export function createEscalationConsumer(
         nextAttemptStatus: event.payload.nextAttemptStatus,
         assignmentReleased: event.payload.assignmentReleased,
         supervisorAttentionRequired: event.payload.supervisorAttentionRequired,
+        notificationPublished: notificationPublisher !== undefined,
         deadlineAt: event.payload.deadlineAt,
         escalatedAt: event.payload.escalatedAt,
       };

@@ -5,8 +5,14 @@ import type {
 } from '@orbit/messaging';
 import { createLogger, type Logger } from '@orbit/observability';
 import type { EscalationWorkerConfig } from './config/index.js';
-import { createEscalationConsumer } from './consumers/escalation-consumer.js';
-import type { EscalationPublisher } from './consumers/escalation-publisher.js';
+import {
+  createEscalationConsumer,
+  type EscalationConsumerHook,
+} from './consumers/escalation-consumer.js';
+import type {
+  EscalationNotificationPublisher,
+  EscalationPublisher,
+} from './consumers/escalation-publisher.js';
 import type { AttemptReconciler } from './consumers/escalation-reconciler.js';
 import type { EscalationRepository } from './models/escalation-repository.js';
 import { EscalationService, type EscalationScanResult } from './services/escalation-service.js';
@@ -18,6 +24,8 @@ export interface EscalationWorkerOptions {
   >;
   readonly repository: EscalationRepository;
   readonly publisher?: EscalationPublisher;
+  readonly notificationPublisher?: EscalationNotificationPublisher;
+  readonly onEscalation?: EscalationConsumerHook;
   readonly reconciler?: AttemptReconciler;
   readonly sqsClient?: SqsConsumerClient;
   readonly escalationQueueUrl?: string;
@@ -99,6 +107,10 @@ export function createEscalationWorker(options: EscalationWorkerOptions): Escala
           client: options.sqsClient,
           queueUrl: options.escalationQueueUrl,
           logger: options.logger ?? createLogger({ service: 'escalation-worker' }),
+          ...(options.notificationPublisher !== undefined
+            ? { notificationPublisher: options.notificationPublisher }
+            : {}),
+          ...(options.onEscalation !== undefined ? { onEscalation: options.onEscalation } : {}),
           ...(options.waitTimeSeconds !== undefined
             ? { waitTimeSeconds: options.waitTimeSeconds }
             : {}),
@@ -161,12 +173,16 @@ export { loadEscalationWorkerConfig, type EscalationWorkerConfig } from './confi
 export {
   createEscalationConsumer,
   type CreateEscalationConsumerOptions,
+  type EscalationConsumerHook,
 } from './consumers/escalation-consumer.js';
 export {
+  SqsEscalationNotificationPublisher,
   SqsEscalationPublisher,
   type BatchEventPublisher,
+  type EscalationNotificationPublisher,
   type EscalationPublisher,
   type PublishEscalationResult,
+  type PublishNotificationOptions,
   type SqsEscalationPublisherOptions,
 } from './consumers/escalation-publisher.js';
 export type {

@@ -4,7 +4,10 @@ import { buildQueueUrlMap, createSqsClient } from '@orbit/messaging';
 import { createLogger, createServiceMetrics } from '@orbit/observability';
 import { createEscalationWorker } from './app.js';
 import { loadEscalationWorkerConfig } from './config/index.js';
-import { SqsEscalationPublisher } from './consumers/escalation-publisher.js';
+import {
+  SqsEscalationNotificationPublisher,
+  SqsEscalationPublisher,
+} from './consumers/escalation-publisher.js';
 import { PrismaEscalationRepository } from './models/escalation-repository.js';
 
 async function main(): Promise<void> {
@@ -33,11 +36,26 @@ async function main(): Promise<void> {
   const repository = new PrismaEscalationRepository(prisma);
   const queueUrls = buildQueueUrlMap(config.sqsBaseQueueUrl);
   const publisher = SqsEscalationPublisher.fromBaseQueueUrl(sqsClient, config.sqsBaseQueueUrl);
+  const notificationPublisher =
+    config.notificationQueueUrl !== undefined
+      ? SqsEscalationNotificationPublisher.fromQueueUrl(
+          sqsClient,
+          config.sqsBaseQueueUrl,
+          config.notificationQueueUrl
+        )
+      : undefined;
+
+  if (notificationPublisher === undefined) {
+    logger.warn(
+      'NOTIFICATION_QUEUE_URL is not configured; escalation consumer will log escalations without forwarding to notification-send'
+    );
+  }
 
   const worker = createEscalationWorker({
     config,
     repository,
     publisher,
+    ...(notificationPublisher !== undefined ? { notificationPublisher } : {}),
     sqsClient,
     escalationQueueUrl: queueUrls[SQS_QUEUE_NAMES.EMERGENCY_ESCALATION],
     logger,
