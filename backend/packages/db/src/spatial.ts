@@ -20,6 +20,7 @@ export interface FindNearestEligibleRespondersParams {
   readonly lat: number;
   readonly lng: number;
   readonly radiusMeters?: number;
+  readonly jurisdictionWide?: boolean;
   readonly maxStalenessSeconds?: number;
   readonly limit?: number;
 }
@@ -138,6 +139,17 @@ export async function findNearestEligibleResponders(
     });
   }
 
+  const target = Prisma.sql`ST_SetSRID(ST_MakePoint(${coords.lng}, ${coords.lat}), 4326)::geography`;
+  const distance = params.jurisdictionWide
+    ? Prisma.sql`0::double precision`
+    : Prisma.sql`ST_Distance(p.position, ${target})`;
+  const withinRadius = params.jurisdictionWide
+    ? Prisma.empty
+    : Prisma.sql`AND ST_DWithin(p.position, ${target}, ${radiusMeters})`;
+  const order = params.jurisdictionWide
+    ? Prisma.sql`p.observed_at DESC, r.unit_id`
+    : Prisma.sql`p.position <-> ${target}`;
+
   const query = Prisma.sql`
     SELECT
       r.id,
@@ -145,10 +157,7 @@ export async function findNearestEligibleResponders(
       r.phone_number AS "phoneNumber",
       ST_Y(p.position::geometry) AS lat,
       ST_X(p.position::geometry) AS lng,
-      ST_Distance(
-        p.position,
-        ST_SetSRID(ST_MakePoint(${coords.lng}, ${coords.lat}), 4326)::geography
-      ) AS "distanceMeters",
+      ${distance} AS "distanceMeters",
       p.observed_at AS "observedAt"
     FROM responders AS r
     JOIN responder_locations AS p ON p.responder_id = r.id
@@ -156,18 +165,14 @@ export async function findNearestEligibleResponders(
       AND r.service_type = ${serviceParsed.data}
       AND r.status = 'on-duty'
       AND p.observed_at > now() - (${maxStalenessSeconds} * interval '1 second')
-      AND ST_DWithin(
-        p.position,
-        ST_SetSRID(ST_MakePoint(${coords.lng}, ${coords.lat}), 4326)::geography,
-        ${radiusMeters}
-      )
+      ${withinRadius}
       AND NOT EXISTS (
         SELECT 1
         FROM dispatch_assignments AS a
         WHERE a.responder_id = r.id
           AND a.released_at IS NULL
       )
-    ORDER BY p.position <-> ST_SetSRID(ST_MakePoint(${coords.lng}, ${coords.lat}), 4326)::geography
+    ORDER BY ${order}
     LIMIT ${limit}
   `;
 

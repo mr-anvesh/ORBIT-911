@@ -492,6 +492,43 @@ describe('@orbit/dispatch-service gRPC microservice', () => {
     }
   });
 
+  it('reserves an available police unit for an incident without caller coordinates', async () => {
+    const ctx = await withIsolatedApp();
+    try {
+      seedStandardScenario(ctx.repo);
+      ctx.repo.seedIncident({
+        id: INCIDENT_A_ID,
+        jurisdictionId: JURISDICTION_ID,
+        status: 'approved',
+        version: 1,
+        callerLocation: null,
+        aiRecommendedDispatch: ['police'],
+        aiSummary: null,
+        aiSeverity: null,
+      });
+      ctx.finder.setCandidates([makeCandidate(RESPONDER_1_ID, UNIT_1_ID, PHONE_1)]);
+
+      const response = await unaryCall(
+        ctx.client.triggerDispatch.bind(ctx.client),
+        {
+          incidentId: INCIDENT_A_ID,
+          services: ['police'],
+          expectedIncidentVersion: 1,
+          idempotencyKey: 'dispatch-without-caller-location',
+          jurisdictionId: JURISDICTION_ID,
+        },
+        makeAuthMetadata()
+      );
+
+      expect(ctx.finder.calls[0]?.jurisdictionWide).toBe(true);
+      expect(response.coverage).toEqual([
+        { serviceType: 'police', status: 'reserved', assignedUnitId: UNIT_1_ID },
+      ]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
   it('reports no_unit_available when no candidates exist and falls back to aiRecommendedDispatch', async () => {
     const ctx = await withIsolatedApp();
     try {

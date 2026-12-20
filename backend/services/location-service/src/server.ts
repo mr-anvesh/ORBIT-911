@@ -1,10 +1,23 @@
+import { WsServerEventSchema } from '@orbit/contracts';
 import { createPrismaClient, isReplicatedPrismaClient } from '@orbit/db';
 import { createLogger, createServiceMetrics } from '@orbit/observability';
 import { ServerCredentials } from '@orbit/proto';
-import { checkRedisHealth, closeRedisClient, createRedisClient } from '@orbit/redis';
+import {
+  checkRedisHealth,
+  closeRedisClient,
+  createRedisClient,
+  realtimeJurisdictionChannel,
+} from '@orbit/redis';
 import { createLocationGrpcApp } from './app.js';
 import { loadLocationServiceConfig } from './config/index.js';
 import { CompositeLocationRepository } from './models/location-repository.js';
+
+// Allocate the channel sequence and publish together so concurrent reporters cannot reorder it.
+const PUBLISH_MAP_UPDATE = `
+  local event = cjson.decode(ARGV[2])
+  event.seq = redis.call('INCR', KEYS[1])
+  return redis.call('PUBLISH', ARGV[1], cjson.encode(event))
+`;
 
 async function main(): Promise<void> {
   const config = loadLocationServiceConfig();
@@ -44,6 +57,25 @@ async function main(): Promise<void> {
     prisma,
     logger,
     unitStateTtlSeconds: Math.max(config.maxLocationStalenessSeconds * 2, 60),
+    ...(redisClient !== null && {
+      publishMapUpdate: async (jurisdictionId, update) => {
+        const channel = realtimeJurisdictionChannel(jurisdictionId);
+        const event = WsServerEventSchema.parse({
+          type: 'map.delta',
+          jurisdictionId,
+          seq: 0,
+          timestamp: new Date().toISOString(),
+          updates: [update],
+        });
+        await redisClient.eval(
+          PUBLISH_MAP_UPDATE,
+          1,
+          `${channel}:map:seq`,
+          channel,
+          JSON.stringify(event)
+        );
+      },
+    }),
   });
 
   const app = await createLocationGrpcApp({

@@ -53,6 +53,7 @@ const FindCandidatesProtoSchema = z
     targetLat: z.number(),
     targetLng: z.number(),
     radiusMeters: z.number().finite().nonnegative(),
+    jurisdictionWide: z.boolean().optional(),
     limit: z.number().int().min(0).max(100),
     maxStalenessSeconds: z.number().int().nonnegative(),
   })
@@ -204,6 +205,7 @@ export class LocationController {
       serviceType: input.serviceType,
       targetLat: input.targetLat,
       targetLng: input.targetLng,
+      ...(input.jurisdictionWide === true ? { jurisdictionWide: true } : {}),
       ...(input.radiusMeters > 0 ? { radiusMeters: input.radiusMeters } : {}),
       ...(input.limit > 0 ? { limit: input.limit } : {}),
       ...(input.maxStalenessSeconds > 0 ? { maxStalenessSeconds: input.maxStalenessSeconds } : {}),

@@ -14,6 +14,7 @@ import {
   type SeqNumber,
   type ServiceType,
   type UnitId,
+  type WsServerEvent,
 } from '@orbit/contracts';
 import {
   Prisma,
@@ -118,6 +119,7 @@ export interface FindCandidatesQuery {
   readonly serviceType: ServiceType;
   readonly targetLat: number;
   readonly targetLng: number;
+  readonly jurisdictionWide?: boolean;
   readonly radiusMeters: number;
   readonly limit: number;
   readonly maxStalenessSeconds: number;
@@ -231,6 +233,14 @@ export class InMemoryLocationRepository implements LocationRepository {
       });
     }
 
+    const registered = this.respondersById.get(input.responderId);
+    if (registered !== undefined && registered.unitId !== input.unitId) {
+      throw new DomainError({
+        code: 'CONFLICT',
+        message: 'Responder is already registered to a different unit',
+      });
+    }
+
     const record: ResponderRecord = {
       responderId: input.responderId,
       unitId: input.unitId,
@@ -329,7 +339,9 @@ export class InMemoryLocationRepository implements LocationRepository {
         continue;
       }
 
-      const distanceMeters = haversineDistanceMeters(target, { lat: loc.lat, lng: loc.lng });
+      const distanceMeters = query.jurisdictionWide
+        ? 0
+        : haversineDistanceMeters(target, { lat: loc.lat, lng: loc.lng });
       if (distanceMeters > query.radiusMeters) {
         continue;
       }
@@ -346,7 +358,11 @@ export class InMemoryLocationRepository implements LocationRepository {
       });
     }
 
-    candidates.sort((a, b) => a.distanceMeters - b.distanceMeters);
+    candidates.sort((a, b) =>
+      query.jurisdictionWide
+        ? Date.parse(b.observedAt) - Date.parse(a.observedAt) || a.unitId.localeCompare(b.unitId)
+        : a.distanceMeters - b.distanceMeters
+    );
     return {
       candidates: candidates.slice(0, query.limit),
       fallbackUsed: false,
@@ -397,6 +413,10 @@ export interface CompositeLocationRepositoryOptions {
   readonly prisma: LocationPrismaClient;
   readonly logger?: Logger;
   readonly unitStateTtlSeconds?: number;
+  readonly publishMapUpdate?: (
+    jurisdictionId: JurisdictionId,
+    update: Extract<WsServerEvent, { type: 'map.delta' }>['updates'][number]
+  ) => Promise<void>;
 }
 
 function parseDutyStatusFromDb(raw: string): LocationDutyStatus {
@@ -441,6 +461,7 @@ export class CompositeLocationRepository implements LocationRepository {
   private readonly prisma: LocationPrismaClient;
   private readonly logger: Logger | undefined;
   private readonly unitStateTtlSeconds: number;
+  private readonly publishMapUpdate: CompositeLocationRepositoryOptions['publishMapUpdate'];
   private readonly serviceTypeByUnitId = new Map<UnitId, ServiceType>();
   private readonly identityByResponderId = new Map<ResponderId, ResponderIdentity>();
 
@@ -449,6 +470,7 @@ export class CompositeLocationRepository implements LocationRepository {
     this.prisma = options.prisma;
     this.logger = options.logger;
     this.unitStateTtlSeconds = options.unitStateTtlSeconds ?? 60;
+    this.publishMapUpdate = options.publishMapUpdate;
   }
 
   public async upsertResponderDuty(input: UpsertResponderDutyInput): Promise<ResponderRecord> {
@@ -473,7 +495,19 @@ export class CompositeLocationRepository implements LocationRepository {
           AND responders.jurisdiction_id = EXCLUDED.jurisdiction_id
         RETURNING id, unit_id, jurisdiction_id, service_type, phone_number, status, created_at, updated_at
       `
-    );
+    ).catch((error: unknown) => {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2010' &&
+        error.meta?.code === '23505'
+      ) {
+        throw new DomainError({
+          code: 'CONFLICT',
+          message: 'Responder is already registered to a different unit',
+        });
+      }
+      throw error;
+    });
 
     const row = rows[0];
     if (row === undefined) {
@@ -625,6 +659,25 @@ export class CompositeLocationRepository implements LocationRepository {
           ...(input.headingDegrees !== undefined ? { heading: input.headingDegrees } : {}),
         });
 
+        if (this.publishMapUpdate !== undefined) {
+          try {
+            await this.publishMapUpdate(input.jurisdictionId, {
+              responderId: input.responderId,
+              unitId: input.unitId,
+              serviceType: input.serviceType,
+              status: redisStatus,
+              location: { lat: input.lat, lng: input.lng },
+              observedAt: input.observedAt,
+              ...(input.headingDegrees !== undefined ? { heading: input.headingDegrees } : {}),
+            });
+          } catch (error) {
+            this.logger?.warn(
+              { err: error, unitId: input.unitId },
+              'Failed to publish responder map update'
+            );
+          }
+        }
+
         return { accepted: true, latestSeq: updateResult.seq };
       } catch (error) {
         this.logger?.warn(
@@ -663,7 +716,7 @@ export class CompositeLocationRepository implements LocationRepository {
   public async findNearestFreeCandidates(
     query: FindCandidatesQuery
   ): Promise<FindCandidatesResult> {
-    if (this.redis !== null) {
+    if (this.redis !== null && !query.jurisdictionWide) {
       try {
         const candidates = await this.findCandidatesFromRedis(this.redis, query);
         return { candidates, fallbackUsed: false };
@@ -684,6 +737,7 @@ export class CompositeLocationRepository implements LocationRepository {
       serviceType: query.serviceType,
       lat: query.targetLat,
       lng: query.targetLng,
+      ...(query.jurisdictionWide === true ? { jurisdictionWide: true } : {}),
       radiusMeters: query.radiusMeters,
       maxStalenessSeconds: query.maxStalenessSeconds,
       limit: query.limit,

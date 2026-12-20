@@ -37,6 +37,7 @@ message FindCandidatesRequest {
   double radius_meters = 5;
   int32 limit = 6;
   int32 max_staleness_seconds = 7;
+  optional bool jurisdiction_wide = 8;
 }
 
 message CandidateUnit {

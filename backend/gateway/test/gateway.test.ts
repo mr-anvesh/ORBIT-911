@@ -481,6 +481,35 @@ describe('@orbit/gateway integration', () => {
     expect(webhookRes.body.error.code).toBe('NOT_IMPLEMENTED');
   });
 
+  it.each([
+    {
+      message: {
+        type: 'end-of-call-report',
+        call: { id: 'dispatch-call', type: 'outboundPhoneCall' },
+        transcript: 'Smoke reported at a warehouse',
+      },
+    },
+    {
+      type: 'end-of-call-report',
+      call: {
+        id: 'dispatch-call',
+        metadata: { attemptId: 'dispatch-attempt', assignmentId: 'dispatch-assignment' },
+      },
+      transcript: 'Smoke reported at a warehouse',
+    },
+  ])('does not send outbound dispatch reports to intake', async (report) => {
+    const app = createGatewayApp({
+      config: createTestConfig(),
+      clients: buildClients(),
+      logger: silentLogger,
+    });
+
+    const response = await request(app).post('/v1/intake/webhooks/vapi').send(report);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ ignored: true, eventType: 'end-of-call-report' });
+  });
+
   it('returns 400 VALIDATION_ERROR on invalid Zod request bodies, queries, and params', async () => {
     const app = createGatewayApp({
       config: createTestConfig(),
@@ -800,6 +829,7 @@ describe('@orbit/gateway integration', () => {
       });
     expect(dutyRes.status).toBe(200);
     expect(dutyRes.body.unitId).toBe('POLICE-07');
+    expect(dutyRes.body.standalone).toBe(false);
 
     // Maps ETA succeeds, nearby returns 501 when LocationService.nearbyPlaces is not connected
     const etaRes = await request(app)
@@ -873,6 +903,12 @@ describe('@orbit/gateway integration', () => {
         approximate: false,
       }),
       setResponderDuty: async (req) => {
+        if (req.responderId === USER_ID) {
+          throw createGrpcError(
+            GrpcStatus.ALREADY_EXISTS,
+            'Responder is already registered to a different unit'
+          );
+        }
         capturedResponderIds.push(req.responderId);
         return {
           responderId: req.responderId,
@@ -889,6 +925,30 @@ describe('@orbit/gateway integration', () => {
       logger: silentLogger,
     });
 
+    const operatorToken = await signAdminJwt(signingKey, 'admin');
+    const testDuty = {
+      unitId: 'ALPHA-1',
+      serviceType: 'police',
+      status: 'on-duty',
+      phoneNumber: '+12025550101',
+    };
+    const operatorDuty = await request(app)
+      .post('/v1/responders/me/duty')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', `orbit_admin_jwt=${operatorToken}`)
+      .send(testDuty);
+    expect(operatorDuty.status).toBe(409);
+    expect(operatorDuty.body.error.details).toEqual({ useStandaloneResponder: true });
+
+    const responderToken = await signAdminJwt(signingKey, 'responder');
+    const responderDuty = await request(app)
+      .post('/v1/responders/me/duty')
+      .set('Origin', ALLOWED_ORIGIN)
+      .set('Cookie', `orbit_admin_jwt=${responderToken}`)
+      .send(testDuty);
+    expect(responderDuty.status).toBe(409);
+    expect(responderDuty.body.error.details).toBeUndefined();
+
     const onDutyRes = await request(app)
       .post('/v1/responders/me/duty')
       .set('Origin', ALLOWED_ORIGIN)
@@ -901,6 +961,7 @@ describe('@orbit/gateway integration', () => {
     expect(onDutyRes.status).toBe(200);
     expect(onDutyRes.body.unitId).toBe('ALPHA-1');
     expect(onDutyRes.body.status).toBe('on-duty');
+    expect(onDutyRes.body.standalone).toBe(true);
 
     const locRes = await request(app)
       .post('/v1/responders/me/location')

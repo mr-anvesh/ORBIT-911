@@ -403,16 +403,12 @@ function mapAuthSessionResult(
   };
 }
 
-function nonEmptyText(value: string | null | undefined): string | undefined {
+function nonEmptyText(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     return undefined;
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function getVapiEventType(body: VapiWebhookBody): string {
-  return 'message' in body ? body.message.type : body.type;
 }
 
 function extractVapiFields(
@@ -704,8 +700,14 @@ export class GatewayService {
   ): Promise<
     intakeV1.IngestWebhookResponse | { readonly ignored: true; readonly eventType: string }
   > {
-    const eventType = getVapiEventType(body);
-    if (eventType !== 'end-of-call-report') {
+    const { type: eventType, call } = 'message' in body ? body.message : body;
+    const dispatchMetadata = call?.metadata;
+    if (
+      eventType !== 'end-of-call-report' ||
+      call?.type === 'outboundPhoneCall' ||
+      (nonEmptyText(dispatchMetadata?.['attemptId']) !== undefined &&
+        nonEmptyText(dispatchMetadata?.['assignmentId']) !== undefined)
+    ) {
       return { ignored: true, eventType };
     }
     const intake = requireServiceClient(this.clients.intake, 'IntakeService');

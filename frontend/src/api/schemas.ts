@@ -200,6 +200,7 @@ export const SetResponderDutyResponseSchema = z.object({
   unitId: z.string().min(1),
   status: ResponderDutyStatusSchema,
   updatedAt: z.string().datetime(),
+  standalone: z.boolean().optional(),
 });
 export type SetResponderDutyResponse = z.infer<typeof SetResponderDutyResponseSchema>;
 

@@ -52,6 +52,7 @@ export function createCorsMiddleware(allowedOrigins: readonly string[]): Request
       'Authorization',
       'X-Correlation-Id',
       'Idempotency-Key',
+      'X-Unit-Id',
       'Traceparent',
       'Tracestate',
       'X-Vapi-Secret',

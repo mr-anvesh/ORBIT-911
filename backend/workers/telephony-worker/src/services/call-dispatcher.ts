@@ -108,10 +108,10 @@ function buildDefaultIncidentDetails(
   };
 }
 
-function buildVapiTransientAssistant(
+function buildVapiDispatchInstructions(
   event: DispatchAttemptRequestedEventV1,
   details: DispatchIncidentDetails
-): Record<string, unknown> {
+) {
   const locationStr = details.location ?? 'Unknown location';
   return {
     model: {
@@ -121,7 +121,9 @@ function buildVapiTransientAssistant(
         {
           role: 'system',
           content:
-            'You are an AI emergency dispatch operator calling emergency services to report a verified incident.\n\n' +
+            'You are calling emergency services on behalf of ORBIT to report an existing incident. ' +
+            'The person answering is the dispatcher. Read the incident details and ask them to confirm receipt. ' +
+            'Answer follow-up questions using the details below. Say when information is unavailable.\n\n' +
             'IDENTIFY YOURSELF: "This is the ORBIT AI Emergency Dispatch System."\n\n' +
             'REPORT THE INCIDENT CLEARLY:\n' +
             `- Service: ${event.payload.serviceType}\n` +
@@ -134,10 +136,6 @@ function buildVapiTransientAssistant(
         },
       ],
     },
-    voice: {
-      provider: '11labs',
-      voiceId: 'sarah',
-    },
     firstMessage:
       `This is the ORBIT AI Emergency Dispatch System with an emergency report. ` +
       `Incident: ${details.classification} with ${details.severity} severity. ` +
@@ -145,9 +143,6 @@ function buildVapiTransientAssistant(
       `Location: ${locationStr}. ` +
       `Please confirm you have received these details.`,
     firstMessageMode: 'assistant-speaks-first',
-    endCallMessage:
-      'Thank you for receiving this dispatch. The ORBIT system will follow up if additional information becomes available. Goodbye.',
-    maxDurationSeconds: 120,
   };
 }
 
@@ -402,9 +397,11 @@ export class CallDispatcher {
       },
     };
 
+    const dispatchInstructions = buildVapiDispatchInstructions(event, details);
     if (this.config.vapiAssistantId !== undefined) {
       bodyPayload['assistantId'] = this.config.vapiAssistantId;
       bodyPayload['assistantOverrides'] = {
+        ...dispatchInstructions,
         variableValues: {
           classification: details.classification,
           severity: details.severity,
@@ -415,7 +412,13 @@ export class CallDispatcher {
         },
       };
     } else {
-      bodyPayload['assistant'] = buildVapiTransientAssistant(event, details);
+      bodyPayload['assistant'] = {
+        ...dispatchInstructions,
+        voice: { provider: '11labs', voiceId: 'sarah' },
+        endCallMessage:
+          'Thank you for receiving this dispatch. The ORBIT system will follow up if additional information becomes available. Goodbye.',
+        maxDurationSeconds: 120,
+      };
     }
 
     const fetchResult = await this.fetchWithTimeout(VAPI_CALLS_API_URL, {

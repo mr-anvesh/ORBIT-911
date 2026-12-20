@@ -217,6 +217,19 @@ a {
   border: 1px solid var(--border);
 }
 
+.orbit-map-incident-dot {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #18181b;
+}
+
+.orbit-map-incident-dot[data-selected='true'] {
+  box-shadow: 0 0 0 3px #18181b;
+}
+
 .orbit-map-fallback {
   border: 1px dashed var(--border);
   border-radius: 8px;

@@ -58,6 +58,7 @@ export interface FindNearestFreeCandidatesCommand {
   readonly serviceType: ServiceType;
   readonly targetLat: number;
   readonly targetLng: number;
+  readonly jurisdictionWide?: boolean;
   readonly radiusMeters?: number;
   readonly limit?: number;
   readonly maxStalenessSeconds?: number;
@@ -206,6 +207,7 @@ export class LocationDomainService {
       serviceType: command.serviceType,
       targetLat: command.targetLat,
       targetLng: command.targetLng,
+      ...(command.jurisdictionWide === true ? { jurisdictionWide: true } : {}),
       radiusMeters,
       limit,
       maxStalenessSeconds,

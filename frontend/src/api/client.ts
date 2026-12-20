@@ -81,6 +81,7 @@ export class ApiError extends Error {
 export interface ApiClientConfig {
   readonly baseUrl?: string;
   readonly fetchFn?: typeof fetch;
+  readonly credentials?: RequestCredentials;
 }
 
 export interface AdminLoginInput {
@@ -243,9 +244,11 @@ function encodeQuery(params: Record<string, string | number | undefined>): strin
 export class OrbitApiClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
+  private readonly credentials: RequestCredentials;
 
   public constructor(config: ApiClientConfig = {}) {
     this.baseUrl = normalizeBaseUrl(config.baseUrl ?? import.meta.env.VITE_API_BASE_URL);
+    this.credentials = config.credentials ?? 'include';
     this.fetchFn = config.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
   }
 
@@ -271,7 +274,7 @@ export class OrbitApiClient {
 
     const response = await this.fetchFn(url, {
       method: options.method ?? 'GET',
-      credentials: 'include',
+      credentials: this.credentials,
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: options.signal,
@@ -491,3 +494,4 @@ export class OrbitApiClient {
 }
 
 export const apiClient = new OrbitApiClient();
+export const standaloneResponderApi = new OrbitApiClient({ credentials: 'omit' });

@@ -384,6 +384,47 @@ describe('CallDispatcher', () => {
     }
   });
 
+  it.each([undefined, 'saved-intake-assistant'])(
+    'reports the incident first with Vapi assistant %s',
+    async (vapiAssistantId) => {
+      const repository = new InMemoryTelephonyRepository();
+      const { event, attempt } = createDispatchEvent();
+      repository.seedAttempt(attempt);
+      repository.seedIncidentDetails(event.payload.incidentId, {
+        classification: 'fire',
+        severity: 'critical',
+        summary: 'Smoke reported at a warehouse',
+        location: '12 Oak Street',
+      });
+      const fetchMock = vi.fn<FetchFn>(async () => jsonResponse({ id: 'dispatch-call' }, 201));
+      const worker = createTelephonyWorker({
+        config: createBaseConfig({ vapiAssistantId }),
+        repository,
+        logger: createSilentLogger(),
+        fetchFn: fetchMock,
+      });
+
+      await worker.dispatcher.dispatch(event);
+
+      const call = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+      expect(call.assistantId).toBe(vapiAssistantId);
+      expect(call.assistantOverrides ?? call.assistant).toMatchObject({
+        firstMessageMode: 'assistant-speaks-first',
+        firstMessage: expect.stringMatching(
+          /fire.*critical.*Smoke reported at a warehouse.*12 Oak Street/
+        ),
+        model: {
+          messages: [
+            expect.objectContaining({
+              role: 'system',
+              content: expect.stringContaining('report an existing incident'),
+            }),
+          ],
+        },
+      });
+    }
+  );
+
   it('falls back to Twilio with XML-escaped TwiML when Vapi returns a server rejection', async () => {
     const repository = new InMemoryTelephonyRepository();
     const { event, attempt } = createDispatchEvent();

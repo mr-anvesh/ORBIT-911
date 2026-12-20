@@ -527,6 +527,23 @@ describe('@orbit/location-service gRPC microservice', () => {
     expect(result.candidates).toHaveLength(1);
     expect(result.candidates[0]?.unitId).toBe(UNIT_A);
     expect(result.candidates[0]?.phoneNumber).toBe('+15551234567');
+
+    const withoutCallerLocation = await unaryCall(
+      locationClient.findNearestFreeCandidates.bind(locationClient),
+      {
+        jurisdictionId: JURISDICTION_ID,
+        serviceType: 'police',
+        targetLat: 0,
+        targetLng: 0,
+        jurisdictionWide: true,
+        radiusMeters: 5_000,
+        limit: 5,
+        maxStalenessSeconds: 30,
+      },
+      authMetadata
+    );
+
+    expect(withoutCallerLocation.candidates.map(({ unitId }) => unitId)).toEqual([UNIT_A]);
   });
 
   it('NearbyPlaces RPC returns mapped places and validates coords, radius, and maxResultCount', async () => {
@@ -880,6 +897,45 @@ describe('@orbit/location-service gRPC microservice', () => {
     ).rejects.toMatchObject({ code: GrpcStatus.UNAVAILABLE });
   });
 
+  it('publishes accepted responder locations with their service type and skips stale fixes', async () => {
+    const publishMapUpdate = vi.fn().mockResolvedValue(undefined);
+    const redis = {
+      ...createFailingRedisStub(),
+      eval: vi.fn().mockResolvedValueOnce([1, 1]).mockResolvedValueOnce([0, 1]),
+      geoadd: vi.fn().mockResolvedValue(1),
+      xadd: vi.fn().mockResolvedValue('1-0'),
+    };
+    const prisma: LocationPrismaClient = {
+      responder: { upsert: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() },
+      $queryRaw: vi.fn(),
+      $executeRaw: vi.fn(),
+    };
+    const repository = new CompositeLocationRepository({ redis, prisma, publishMapUpdate });
+    const fix = {
+      responderId: RESPONDER_A,
+      unitId: UNIT_A,
+      jurisdictionId: JURISDICTION_ID,
+      serviceType: 'police',
+      status: 'on-duty',
+      lat: 28.615,
+      lng: 77.21,
+      observedAt: '2026-12-20T00:00:00.000Z',
+      seq: parseSeqNumber(1),
+    } as const;
+
+    await expect(repository.ingestLocation(fix)).resolves.toMatchObject({ accepted: true });
+    await expect(repository.ingestLocation(fix)).resolves.toMatchObject({ accepted: false });
+    expect(publishMapUpdate).toHaveBeenCalledTimes(1);
+    expect(publishMapUpdate).toHaveBeenCalledWith(JURISDICTION_ID, {
+      responderId: RESPONDER_A,
+      unitId: UNIT_A,
+      serviceType: 'police',
+      status: 'on-duty',
+      location: { lat: 28.615, lng: 77.21 },
+      observedAt: fix.observedAt,
+    });
+  });
+
   it('CompositeLocationRepository falls back to PostGIS with fallbackUsed=true when Redis is down', async () => {
     const observedAt = new Date('2026-12-20T00:00:00.000Z');
     const prismaStub: LocationPrismaClient = {
@@ -1124,11 +1180,12 @@ describe('@orbit/location-service gRPC microservice', () => {
     const authMetadata = makeAuthMetadata();
     const otherJurisdictionId = parseJurisdictionId('99999999-9999-4999-8999-999999999999');
     const guardedUnit = parseUnitId('POL-GUARD-01');
+    const ownerId = parseResponderId('98768765-9876-4987-8987-987654321098');
 
     await unaryCall(
       locationClient.setResponderDuty.bind(locationClient),
       {
-        responderId: RESPONDER_A,
+        responderId: ownerId,
         unitId: guardedUnit,
         jurisdictionId: JURISDICTION_ID,
         serviceType: 'police',
@@ -1159,7 +1216,7 @@ describe('@orbit/location-service gRPC microservice', () => {
       unaryCall(
         locationClient.setResponderDuty.bind(locationClient),
         {
-          responderId: RESPONDER_A,
+          responderId: ownerId,
           unitId: guardedUnit,
           jurisdictionId: otherJurisdictionId,
           serviceType: 'police',
@@ -1170,8 +1227,23 @@ describe('@orbit/location-service gRPC microservice', () => {
       )
     ).rejects.toMatchObject({ code: GrpcStatus.PERMISSION_DENIED });
 
+    await expect(
+      unaryCall(
+        locationClient.setResponderDuty.bind(locationClient),
+        {
+          responderId: ownerId,
+          unitId: parseUnitId('POL-GUARD-02'),
+          jurisdictionId: JURISDICTION_ID,
+          serviceType: 'police',
+          phoneNumber: '+15551112222',
+          status: 'on-duty',
+        },
+        authMetadata
+      )
+    ).rejects.toMatchObject({ code: GrpcStatus.ALREADY_EXISTS });
+
     // Original owner mapping and serviceType remain untouched
-    expect(await repository.resolveResponderById(RESPONDER_A)).toEqual({
+    expect(await repository.resolveResponderById(ownerId)).toEqual({
       unitId: guardedUnit,
       serviceType: 'police',
     });
@@ -1212,7 +1284,7 @@ describe('@orbit/location-service gRPC microservice', () => {
 
     await expect(
       composite.upsertResponderDuty({
-        responderId: RESPONDER_A,
+        responderId: ownerId,
         unitId: guardedUnit,
         jurisdictionId: otherJurisdictionId,
         serviceType: 'police',
@@ -1234,7 +1306,7 @@ describe('@orbit/location-service gRPC microservice', () => {
     // Valid atomic upsert returns mapped ResponderRecord without findUnique/upsert calls
     queryRawMock.mockResolvedValueOnce([
       {
-        id: RESPONDER_A,
+        id: ownerId,
         unit_id: guardedUnit,
         jurisdiction_id: JURISDICTION_ID,
         service_type: 'police',
@@ -1246,7 +1318,7 @@ describe('@orbit/location-service gRPC microservice', () => {
     ]);
 
     const updated = await composite.upsertResponderDuty({
-      responderId: RESPONDER_A,
+      responderId: ownerId,
       unitId: guardedUnit,
       jurisdictionId: JURISDICTION_ID,
       serviceType: 'police',
@@ -1255,7 +1327,7 @@ describe('@orbit/location-service gRPC microservice', () => {
       updatedAt: observedAt,
     });
     expect(updated).toEqual({
-      responderId: RESPONDER_A,
+      responderId: ownerId,
       unitId: guardedUnit,
       jurisdictionId: JURISDICTION_ID,
       serviceType: 'police',

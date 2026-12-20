@@ -125,6 +125,7 @@ export function TrackingPage() {
                           id: snapshot.incidentId,
                           position: snapshot.callerLocation,
                           label: 'Incident',
+                          status: snapshot.status,
                         },
                       ]
                     : []
@@ -134,7 +135,6 @@ export function TrackingPage() {
                     ? [
                         {
                           unitId: snapshot.assignedUnitId ?? 'RESPONDER',
-                          serviceType: 'ambulance',
                           position: displayUnitLocation,
                           status: 'dispatched',
                         },

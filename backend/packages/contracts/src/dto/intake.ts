@@ -19,6 +19,7 @@ export const VapiCallCustomerSchema = z.object({
 
 export const VapiCallSchema = z.object({
   id: z.string().min(1).optional(),
+  type: z.string().min(1).optional(),
   customer: VapiCallCustomerSchema.nullable().optional(),
   metadata: z.record(z.string(), z.unknown()).nullable().optional(),
 });

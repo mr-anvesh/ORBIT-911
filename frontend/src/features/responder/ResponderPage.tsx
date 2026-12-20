@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ApiError, apiClient } from '../../api/client';
+import { ApiError, apiClient, standaloneResponderApi } from '../../api/client';
 import type {
   Coordinates,
   ResponderAssignmentSnapshot,
@@ -11,7 +11,7 @@ import { IncidentMap } from '../../components/IncidentMap';
 import { useUiStore } from '../../stores/uiStore';
 import { OrbitWsClient } from '../../ws/client';
 
-const PING_THROTTLE_MS = 2000;
+const LOCATION_PING_INTERVAL_MS = 5000;
 
 export function ResponderPage() {
   const wsConnectionState = useUiStore((s) => s.wsConnectionState);
@@ -26,28 +26,32 @@ export function ResponderPage() {
   const [seqCount, setSeqCount] = useState(0);
   const [isAcknowledging, setIsAcknowledging] = useState(false);
   const [isTogglingDuty, setIsTogglingDuty] = useState(false);
+  const [useStandaloneResponder, setUseStandaloneResponder] = useState(false);
+  const responderApi = useStandaloneResponder ? standaloneResponderApi : apiClient;
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const seqRef = useRef(0);
-  const lastPingAtRef = useRef(0);
-  const watchIdRef = useRef<number | null>(null);
+  const [locationError, setLocationError] = useState<string | null>(null);
   const unitIdRef = useRef(unitId);
   unitIdRef.current = unitId;
 
   const fetchAssignmentSnapshot = useCallback(async () => {
     try {
       const trimmedUnitId = unitIdRef.current.trim();
-      const active = await apiClient.getActiveResponderAssignment(
+      const active = await responderApi.getActiveResponderAssignment(
         trimmedUnitId.length > 0 ? trimmedUnitId : undefined
       );
       setAssignment(active);
-      if (active) {
-        setDutyStatus('dispatched');
-      }
+      setDutyStatus((status) => {
+        if (status === 'off-duty') {
+          return status;
+        }
+        return active ? 'dispatched' : 'on-duty';
+      });
     } catch {
       // Responder may not have an active assignment yet.
     }
-  }, []);
+  }, [responderApi]);
 
   useEffect(() => {
     if (dutyStatus === 'off-duty' || unitId.trim().length === 0) {
@@ -55,6 +59,10 @@ export function ResponderPage() {
     }
 
     fetchAssignmentSnapshot();
+    if (useStandaloneResponder) {
+      const interval = setInterval(fetchAssignmentSnapshot, LOCATION_PING_INTERVAL_MS);
+      return () => clearInterval(interval);
+    }
 
     const wsClient = new OrbitWsClient({
       routePath: '/responder',
@@ -90,65 +98,79 @@ export function ResponderPage() {
       wsClient.disconnect();
       setWsConnectionState('disconnected');
     };
-  }, [dutyStatus, fetchAssignmentSnapshot, serviceType, setWsConnectionState, unitId]);
+  }, [dutyStatus, fetchAssignmentSnapshot, serviceType, setWsConnectionState, unitId, useStandaloneResponder]);
+
+  const isOnDuty = dutyStatus !== 'off-duty';
 
   useEffect(() => {
-    if (dutyStatus === 'off-duty' || !navigator.geolocation) {
-      if (watchIdRef.current !== null && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-        watchIdRef.current = null;
-      }
+    if (!isOnDuty || !navigator.geolocation) {
       return;
     }
 
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (position) => {
-        const nextCoords: Coordinates = {
-          lat: position.coords.latitude,
-          lng: position.coords.longitude,
-        };
-        setCurrentLocation(nextCoords);
-
-        const now = Date.now();
-        if (now - lastPingAtRef.current < PING_THROTTLE_MS) {
-          return;
-        }
-        lastPingAtRef.current = now;
-        seqRef.current += 1;
-        const seq = seqRef.current;
-        setSeqCount(seq);
-
-        apiClient
-          .pingResponderLocation(
-            {
-              lat: nextCoords.lat,
-              lng: nextCoords.lng,
-              accuracy: position.coords.accuracy,
-              heading: position.coords.heading ?? undefined,
-              observedAt: new Date(position.timestamp).toISOString(),
-              seq,
-            },
-            unitIdRef.current.trim() || undefined
-          )
-          .catch((err) => {
-            if (err instanceof ApiError || err instanceof Error) {
-              setErrorMessage(err.message);
-            }
-          });
-      },
-      (geoError) => {
-        setErrorMessage(geoError.message);
-      },
-      { enableHighAccuracy: true, maximumAge: 2000 }
-    );
-
-    return () => {
-      if (watchIdRef.current !== null && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-        watchIdRef.current = null;
+    let stopped = false;
+    let timeout: ReturnType<typeof setTimeout>;
+    const scheduleNextFix = () => {
+      if (!stopped) {
+        timeout = setTimeout(reportLocation, LOCATION_PING_INTERVAL_MS);
       }
     };
-  }, [dutyStatus]);
+
+    function reportLocation() {
+      navigator.geolocation.getCurrentPosition(
+        async (position) => {
+          if (stopped) {
+            return;
+          }
+          const nextCoords: Coordinates = {
+            lat: position.coords.latitude,
+            lng: position.coords.longitude,
+          };
+          setCurrentLocation(nextCoords);
+          const seq = Math.max(Date.now() * 1000, seqRef.current + 1);
+          seqRef.current = seq;
+
+          try {
+            const result = await responderApi.pingResponderLocation(
+              {
+                ...nextCoords,
+                accuracy: position.coords.accuracy,
+                heading: position.coords.heading ?? undefined,
+                observedAt: new Date(position.timestamp).toISOString(),
+                seq,
+              },
+              unitId.trim()
+            );
+            if (!stopped) {
+              seqRef.current = Math.max(seqRef.current, result.latestSeq ?? seq);
+              if (result.accepted) {
+                setSeqCount((count) => count + 1);
+              }
+              setLocationError(result.accepted ? null : 'Location update was rejected. Retrying.');
+            }
+          } catch (err) {
+            if (!stopped && err instanceof Error) {
+              setLocationError(err.message);
+            }
+          } finally {
+            scheduleNextFix();
+          }
+        },
+        (geoError) => {
+          if (!stopped) {
+            setLocationError(geoError.message);
+            scheduleNextFix();
+          }
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+      );
+    }
+
+    reportLocation();
+    return () => {
+      stopped = true;
+      clearTimeout(timeout);
+    };
+  }, [isOnDuty, responderApi, unitId]);
 
   const handleToggleDuty = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -160,14 +182,24 @@ export function ResponderPage() {
     const nextStatus = dutyStatus === 'off-duty' ? 'on-duty' : 'off-duty';
 
     try {
-      const result = await apiClient.setResponderDuty({
+      const dutyRequest = {
         unitId: unitId.trim(),
         serviceType,
         status: nextStatus,
         phoneNumber: nextStatus === 'on-duty' ? phoneNumber.trim() : undefined,
         location: currentLocation ?? undefined,
+      } as const;
+      let joiningStandalone = useStandaloneResponder;
+      const result = await responderApi.setResponderDuty(dutyRequest).catch((error: unknown) => {
+        if (error instanceof ApiError && error.details?.useStandaloneResponder === true) {
+          joiningStandalone = true;
+          return standaloneResponderApi.setResponderDuty(dutyRequest);
+        }
+        throw error;
       });
-      if (result.status === 'on-duty') {
+      const standalone = result.standalone ?? joiningStandalone;
+      setUseStandaloneResponder(result.status === 'on-duty' && standalone);
+      if (result.status === 'on-duty' && !standalone) {
         try {
           await apiClient.refreshAdminSession();
         } catch {
@@ -177,6 +209,7 @@ export function ResponderPage() {
       setDutyStatus(result.status);
       if (result.status === 'off-duty') {
         setAssignment(null);
+        setLocationError(null);
       }
     } catch (err) {
       const message =
@@ -195,7 +228,7 @@ export function ResponderPage() {
     setIsAcknowledging(true);
     try {
       const resolvedUnitId = assignment.unitId.trim() || unitId.trim();
-      const result = await apiClient.acknowledgeAssignment(
+      const result = await responderApi.acknowledgeAssignment(
         assignment.assignmentId,
         resolvedUnitId.length > 0 ? { unitId: resolvedUnitId } : {}
       );
@@ -231,7 +264,7 @@ export function ResponderPage() {
         </Link>
         <nav className="orbit-nav">
           <span className="orbit-mono" style={{ fontSize: '0.75rem' }}>
-            WS: {wsConnectionState.toUpperCase()}
+            {useStandaloneResponder ? 'ASSIGNMENTS: POLLING' : `WS: ${wsConnectionState.toUpperCase()}`}
           </span>
           <Link to="/admin">Admin Console</Link>
         </nav>
@@ -246,9 +279,9 @@ export function ResponderPage() {
               subscribes to private assignment updates.
             </p>
 
-            {errorMessage && (
+            {(errorMessage || locationError) && (
               <div className="orbit-error" role="alert">
-                {errorMessage}
+                {errorMessage || locationError}
               </div>
             )}
 
@@ -321,7 +354,7 @@ export function ResponderPage() {
               style={{ marginTop: '1rem', fontSize: '0.8rem', color: 'var(--ink-muted)' }}
             >
               <div>Duty Status: {dutyStatus.toUpperCase()}</div>
-              <div>GPS Sequence Sent: #{seqCount}</div>
+              <div>GPS Updates Accepted: {seqCount}</div>
               {currentLocation && (
                 <div>
                   Location: {currentLocation.lat.toFixed(5)}, {currentLocation.lng.toFixed(5)}

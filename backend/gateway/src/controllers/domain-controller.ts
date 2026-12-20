@@ -28,6 +28,8 @@ import {
   type AdminJwtClaims,
   type IdempotencyKey,
 } from '@orbit/contracts';
+import { GrpcStatus } from '@orbit/proto';
+import { isGrpcServiceError } from '../models/grpc-error-mapper.js';
 import type { GatewayConfig } from '../config/index.js';
 import { getValidatedBody, getValidatedParams, getValidatedQuery } from '../middleware/validate.js';
 import type { GatewayService } from '../services/gateway-service.js';
@@ -393,12 +395,31 @@ export function createDomainController(
     async setResponderDuty(req: Request, res: Response): Promise<void> {
       const body = getValidatedBody(req, SetResponderDutyRequestSchema);
       const caller = await resolveOptionalResponderCaller(req, jwksVerifier);
-      const response = await gatewayService.setResponderDuty(
-        body,
-        caller,
-        buildGrpcContextFromRequest(req)
-      );
-      res.status(200).json(response);
+      try {
+        const response = await gatewayService.setResponderDuty(
+          body,
+          caller,
+          buildGrpcContextFromRequest(req)
+        );
+        res.status(200).json({ ...response, standalone: caller === undefined });
+      } catch (error) {
+        if (
+          config.nodeEnv !== 'production' &&
+          body.status === 'on-duty' &&
+          (caller?.role === 'admin' || caller?.role === 'supervisor') &&
+          caller.jurisdictionId === config.defaultJurisdictionId &&
+          isGrpcServiceError(error) &&
+          (error.code === GrpcStatus.ALREADY_EXISTS ||
+            error.code === GrpcStatus.PERMISSION_DENIED)
+        ) {
+          throw new DomainError({
+            code: error.code === GrpcStatus.ALREADY_EXISTS ? 'CONFLICT' : 'FORBIDDEN',
+            message: error.details,
+            details: { useStandaloneResponder: true },
+          });
+        }
+        throw error;
+      }
     },
 
     async getActiveAssignment(req: Request, res: Response): Promise<void> {

@@ -237,6 +237,7 @@ export class DispatchDomainService {
         serviceType,
         targetLat,
         targetLng,
+        jurisdictionWide: incident.callerLocation === null,
         radiusMeters: this.config.candidateRadiusMeters,
         limit: this.candidateLimit,
         maxStalenessSeconds: this.config.candidateMaxStalenessSeconds,

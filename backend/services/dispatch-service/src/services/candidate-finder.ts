@@ -25,6 +25,7 @@ export interface CandidateQuery {
   readonly targetLat: number;
   readonly targetLng: number;
   readonly radiusMeters: number;
+  readonly jurisdictionWide?: boolean;
   readonly limit: number;
   readonly maxStalenessSeconds: number;
   readonly correlationId?: string;
@@ -105,6 +106,7 @@ export class GrpcLocationCandidateFinder implements CandidateFinder {
       serviceType: query.serviceType,
       targetLat: query.targetLat,
       targetLng: query.targetLng,
+      ...(query.jurisdictionWide === true ? { jurisdictionWide: true } : {}),
       radiusMeters: query.radiusMeters,
       limit: query.limit,
       maxStalenessSeconds: query.maxStalenessSeconds,
