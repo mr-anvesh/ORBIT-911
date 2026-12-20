@@ -18,6 +18,7 @@ import { Counter, Rate, Trend } from 'k6/metrics';
 
 const BASE_URL = (__ENV.BASE_URL || 'http://localhost:4000').replace(/\/+$/, '');
 const VAPI_WEBHOOK_SECRET = __ENV.VAPI_WEBHOOK_SECRET || '';
+const JURISDICTION_ID = __ENV.JURISDICTION_ID || '';
 const INTAKE_PER_MIN = Number(__ENV.INTAKE_PER_MIN || '500');
 const DURATION = __ENV.DURATION || '3m';
 const PRE_ALLOCATED_VUS = Number(__ENV.PRE_ALLOCATED_VUS || '40');
@@ -63,6 +64,7 @@ export default function () {
         },
         metadata: {
           source: 'k6-phase4-intake-surge',
+          ...(JURISDICTION_ID ? { jurisdictionId: JURISDICTION_ID } : {}),
         },
       },
       summary: 'Simulated Phase 4 emergency intake call under regional surge.',
