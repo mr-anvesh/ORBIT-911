@@ -131,6 +131,15 @@ export interface TriggerDispatchInput {
   readonly services?: readonly ServiceType[];
 }
 
+export interface AcknowledgeAssignmentInput {
+  readonly accepted?: boolean;
+  readonly notes?: string;
+}
+
+export interface AcknowledgeAssignmentResponse {
+  readonly assignment: ResponderAssignmentSnapshot | null;
+}
+
 export interface LocationPingInput {
   readonly lat: number;
   readonly lng: number;
@@ -432,6 +441,28 @@ export class OrbitApiClient {
     });
     return this.request('/v1/responders/me/assignment', responseSchema).then(
       (res) => res.assignment
+    );
+  }
+
+  public acknowledgeAssignment(
+    assignmentId: string,
+    input: AcknowledgeAssignmentInput = {}
+  ): Promise<AcknowledgeAssignmentResponse> {
+    const responseSchema = z.union([
+      z.object({ assignment: ResponderAssignmentSnapshotSchema }),
+      z.object({ status: z.string().optional() }).transform(() => ({ assignment: null })),
+    ]);
+    return this.request(
+      `/v1/dispatch/assignments/${encodeURIComponent(assignmentId)}/ack`,
+      responseSchema,
+      {
+        method: 'POST',
+        body: {
+          assignmentId,
+          accepted: input.accepted ?? true,
+          ...(input.notes !== undefined ? { notes: input.notes } : {}),
+        },
+      }
     );
   }
 

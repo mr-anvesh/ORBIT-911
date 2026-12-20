@@ -2,10 +2,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiError, apiClient } from '../../api/client';
+import { SERVICE_TYPES } from '../../api/schemas';
 import type {
   IncidentStatus,
   IncidentSummary,
   ListIncidentsResponse,
+  ServiceType,
   WsMapResponderDelta,
 } from '../../api/schemas';
 import { IncidentMap } from '../../components/IncidentMap';
@@ -53,6 +55,9 @@ export function AdminDashboardPage() {
   const [cursor, setCursor] = useState<string | undefined>(undefined);
   const [actionNotes, setActionNotes] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
+  const [selectedDispatchServices, setSelectedDispatchServices] = useState<ServiceType[]>([
+    'ambulance',
+  ]);
   const [responderMap, setResponderMap] = useState<Record<string, WsMapResponderDelta>>({});
 
   const sessionQuery = useQuery({
@@ -161,13 +166,18 @@ export function AdminDashboardPage() {
     mutationFn: ({
       incidentId,
       expectedVersion,
+      dispatchServices,
     }: {
       incidentId: string;
       expectedVersion: number;
+      dispatchServices?: readonly ServiceType[];
     }) =>
       apiClient.approveIncident(incidentId, {
         expectedVersion,
         notes: actionNotes.trim() || undefined,
+        ...(dispatchServices !== undefined && dispatchServices.length > 0
+          ? { dispatchServices }
+          : {}),
       }),
     onSuccess: (updated) => {
       setActionError(null);
@@ -276,6 +286,20 @@ export function AdminDashboardPage() {
   }));
 
   const selectedDetail = detailQuery.data ?? null;
+  const needsManualDispatchServices =
+    selectedDetail !== null &&
+    (selectedDetail.aiStatus === 'manual_review_required' ||
+      selectedDetail.aiRecommendedDispatch.length === 0);
+
+  useEffect(() => {
+    setSelectedDispatchServices(['ambulance']);
+  }, [selectedIncidentId]);
+
+  const toggleDispatchService = (service: ServiceType) => {
+    setSelectedDispatchServices((prev) =>
+      prev.includes(service) ? prev.filter((item) => item !== service) : [...prev, service]
+    );
+  };
 
   return (
     <div className="orbit-shell">
@@ -439,15 +463,63 @@ export function AdminDashboardPage() {
                   />
                 </div>
 
+                {needsManualDispatchServices && (
+                  <fieldset
+                    className="orbit-field"
+                    style={{
+                      border: '1px solid var(--border)',
+                      borderRadius: '6px',
+                      padding: '0.75rem',
+                    }}
+                  >
+                    <legend className="orbit-label">
+                      Dispatch Services (Manual Selection Required)
+                    </legend>
+                    <div className="orbit-row" style={{ gap: '1rem' }}>
+                      {SERVICE_TYPES.map((service) => (
+                        <label
+                          key={service}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.4rem',
+                            cursor: 'pointer',
+                            textTransform: 'capitalize',
+                            fontSize: '0.875rem',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selectedDispatchServices.includes(service)}
+                            onChange={() => toggleDispatchService(service)}
+                          />
+                          {service}
+                        </label>
+                      ))}
+                    </div>
+                    {selectedDispatchServices.length === 0 && (
+                      <div className="orbit-error" style={{ marginTop: '0.5rem', marginBottom: 0 }}>
+                        Select at least one service to approve this incident.
+                      </div>
+                    )}
+                  </fieldset>
+                )}
+
                 <div className="orbit-row">
                   <button
                     type="button"
                     className="orbit-button"
-                    disabled={approveMutation.isPending}
+                    disabled={
+                      approveMutation.isPending ||
+                      (needsManualDispatchServices && selectedDispatchServices.length === 0)
+                    }
                     onClick={() =>
                       approveMutation.mutate({
                         incidentId: selectedDetail.id,
                         expectedVersion: selectedDetail.version,
+                        ...(needsManualDispatchServices
+                          ? { dispatchServices: selectedDispatchServices }
+                          : {}),
                       })
                     }
                   >

@@ -24,6 +24,7 @@ export function ResponderPage() {
   const [currentLocation, setCurrentLocation] = useState<Coordinates | null>(null);
   const [assignment, setAssignment] = useState<ResponderAssignmentSnapshot | null>(null);
   const [seqCount, setSeqCount] = useState(0);
+  const [isAcknowledging, setIsAcknowledging] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const seqRef = useRef(0);
@@ -159,6 +160,38 @@ export function ResponderPage() {
     }
   };
 
+  const handleAcknowledgeAssignment = async () => {
+    if (!assignment) {
+      return;
+    }
+    setErrorMessage(null);
+    setIsAcknowledging(true);
+    try {
+      const result = await apiClient.acknowledgeAssignment(assignment.assignmentId);
+      setAssignment((prev) => {
+        if (!prev) {
+          return result.assignment;
+        }
+        if (!result.assignment) {
+          return { ...prev, status: 'acknowledged' };
+        }
+        return {
+          ...prev,
+          ...result.assignment,
+          callerLocation: result.assignment.callerLocation ?? prev.callerLocation ?? null,
+        };
+      });
+    } catch (err) {
+      const message =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Assignment acknowledgement failed';
+      setErrorMessage(message);
+    } finally {
+      setIsAcknowledging(false);
+    }
+  };
+
   return (
     <div className="orbit-shell">
       <header className="orbit-header">
@@ -282,6 +315,18 @@ export function ResponderPage() {
                   <div>Incident: {assignment.incidentId}</div>
                   <div>Status: {assignment.status.toUpperCase()}</div>
                 </div>
+                {(assignment.status === 'reserved' || assignment.status === 'calling') && (
+                  <div style={{ marginBottom: '0.75rem' }}>
+                    <button
+                      type="button"
+                      className="orbit-button"
+                      disabled={isAcknowledging}
+                      onClick={handleAcknowledgeAssignment}
+                    >
+                      {isAcknowledging ? 'Acknowledging...' : 'Acknowledge Assignment'}
+                    </button>
+                  </div>
+                )}
                 {assignment.callerLocation && (
                   <IncidentMap
                     incidents={[

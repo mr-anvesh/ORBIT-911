@@ -52,10 +52,24 @@ export const SERVICE_COVERAGE_STATUSES = [
   'calling',
   'acknowledged',
   'uncovered',
+  'no_unit_available',
   'failed',
 ] as const;
 export const ServiceCoverageStatusSchema = z.enum(SERVICE_COVERAGE_STATUSES);
 export type ServiceCoverageStatus = z.infer<typeof ServiceCoverageStatusSchema>;
+
+const emptyStringToUndefined = (value: unknown): unknown =>
+  typeof value === 'string' && value.trim().length === 0 ? undefined : value;
+
+const emptyStringToNull = (value: unknown): unknown => {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value === 'string' && value.trim().length === 0) {
+    return null;
+  }
+  return value;
+};
 
 export const CoordinatesSchema = z.object({
   lat: z.number().finite().min(-90).max(90),
@@ -64,12 +78,12 @@ export const CoordinatesSchema = z.object({
 export type Coordinates = z.infer<typeof CoordinatesSchema>;
 
 export const CallerLocationSchema = CoordinatesSchema.extend({
-  address: z.string().min(1).optional(),
-  area: z.string().min(1).optional(),
-  city: z.string().min(1).optional(),
-  state: z.string().min(1).optional(),
-  pincode: z.string().min(1).optional(),
-  source: z.string().min(1).optional(),
+  address: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
+  area: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
+  city: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
+  state: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
+  pincode: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
+  source: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
 });
 export type CallerLocation = z.infer<typeof CallerLocationSchema>;
 
@@ -114,7 +128,7 @@ export const IncidentAssignmentSummarySchema = z.object({
   serviceType: ServiceTypeSchema,
   status: AssignmentStatusSchema,
   createdAt: z.string().datetime(),
-  releasedAt: z.string().datetime().nullable().optional(),
+  releasedAt: z.preprocess(emptyStringToNull, z.string().datetime().nullable()).optional(),
 });
 export type IncidentAssignmentSummary = z.infer<typeof IncidentAssignmentSummarySchema>;
 
@@ -123,12 +137,14 @@ export const IncidentSummarySchema = z.object({
   jurisdictionId: z.string().min(1),
   status: IncidentStatusSchema,
   version: z.number().int().positive(),
-  callerPhone: z.string().nullable(),
-  callerLocation: CallerLocationSchema.nullable(),
+  callerPhone: z.preprocess(emptyStringToNull, z.string().nullable()),
+  callerLocation: CallerLocationSchema.nullable()
+    .optional()
+    .transform((value) => value ?? null),
   aiStatus: AiStatusSchema,
-  aiClassification: AiClassificationSchema.nullable(),
-  aiSeverity: AiSeveritySchema.nullable(),
-  aiSummary: z.string().nullable(),
+  aiClassification: z.preprocess(emptyStringToNull, AiClassificationSchema.nullable()),
+  aiSeverity: z.preprocess(emptyStringToNull, AiSeveritySchema.nullable()),
+  aiSummary: z.preprocess(emptyStringToNull, z.string().nullable()),
   aiRecommendedDispatch: z.array(ServiceTypeSchema),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -136,11 +152,11 @@ export const IncidentSummarySchema = z.object({
 export type IncidentSummary = z.infer<typeof IncidentSummarySchema>;
 
 export const IncidentDetailSchema = IncidentSummarySchema.extend({
-  callId: z.string().nullable(),
-  correlationId: z.string().nullable(),
-  transcript: z.string().nullable(),
-  aiNotes: z.string().nullable(),
-  adminNotes: z.string().nullable(),
+  callId: z.preprocess(emptyStringToNull, z.string().nullable()),
+  correlationId: z.preprocess(emptyStringToNull, z.string().nullable()),
+  transcript: z.preprocess(emptyStringToNull, z.string().nullable()),
+  aiNotes: z.preprocess(emptyStringToNull, z.string().nullable()),
+  adminNotes: z.preprocess(emptyStringToNull, z.string().nullable()),
   assignments: z.array(IncidentAssignmentSummarySchema).optional(),
 });
 export type IncidentDetail = z.infer<typeof IncidentDetailSchema>;
@@ -160,14 +176,14 @@ export type IncidentMutationResponse = z.infer<typeof IncidentMutationResponseSc
 export const ServiceCoverageSchema = z.object({
   serviceType: ServiceTypeSchema,
   status: ServiceCoverageStatusSchema,
-  assignmentId: z.string().min(1).optional(),
-  assignedUnitId: z.string().min(1).optional(),
+  assignmentId: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
+  assignedUnitId: z.preprocess(emptyStringToNull, z.string().min(1).nullable()),
 });
 export type ServiceCoverage = z.infer<typeof ServiceCoverageSchema>;
 
 export const TriggerDispatchResponseSchema = z.object({
   dispatchOperationId: z.string().min(1),
-  incidentId: z.string().min(1),
+  incidentId: z.preprocess(emptyStringToUndefined, z.string().min(1).optional()),
   coverage: z.array(ServiceCoverageSchema),
 });
 export type TriggerDispatchResponse = z.infer<typeof TriggerDispatchResponseSchema>;
@@ -194,8 +210,8 @@ export const ResponderAssignmentSnapshotSchema = z.object({
   serviceType: ServiceTypeSchema,
   status: AssignmentStatusSchema,
   callerLocation: CallerLocationSchema.nullable().optional(),
-  incidentSummary: z.string().nullable().optional(),
-  aiSeverity: AiSeveritySchema.nullable().optional(),
+  incidentSummary: z.preprocess(emptyStringToNull, z.string().nullable()).optional(),
+  aiSeverity: z.preprocess(emptyStringToNull, AiSeveritySchema.nullable()).optional(),
   createdAt: z.string().datetime(),
 });
 export type ResponderAssignmentSnapshot = z.infer<typeof ResponderAssignmentSnapshotSchema>;
