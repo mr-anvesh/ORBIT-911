@@ -396,6 +396,18 @@ function mapAuthSessionResult(
   };
 }
 
+function nonEmptyText(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function getVapiEventType(body: VapiWebhookBody): string {
+  return 'message' in body ? body.message.type : body.type;
+}
+
 function extractVapiFields(
   body: VapiWebhookBody,
   rawBody: string,
@@ -420,6 +432,12 @@ function extractVapiFields(
     const providerEventId = createHash('sha256')
       .update(`${eventType}:${callId}:${rawBody}`)
       .digest('hex');
+    const transcript =
+      nonEmptyText(body.message.artifact?.transcript) ??
+      nonEmptyText(body.message.transcript) ??
+      nonEmptyText(body.message.summary) ??
+      nonEmptyText(body.message.analysis?.summary) ??
+      '';
 
     return {
       provider: 'vapi',
@@ -429,7 +447,7 @@ function extractVapiFields(
       eventType,
       jurisdictionId,
       callerPhone: call?.customer?.number ?? '',
-      transcript: body.message.artifact?.transcript ?? body.message.transcript ?? '',
+      transcript,
       rawPayloadJson: rawBody,
       receivedAt: new Date().toISOString(),
     };
@@ -450,6 +468,12 @@ function extractVapiFields(
   const providerEventId = createHash('sha256')
     .update(`${body.type}:${callId}:${rawBody}`)
     .digest('hex');
+  const transcript =
+    nonEmptyText(body.artifact?.transcript) ??
+    nonEmptyText(body.transcript) ??
+    nonEmptyText(body.summary) ??
+    nonEmptyText(body.analysis?.summary) ??
+    '';
 
   return {
     provider: 'vapi',
@@ -459,7 +483,7 @@ function extractVapiFields(
     eventType: body.type,
     jurisdictionId,
     callerPhone: body.call?.customer?.number ?? body.customer?.number ?? '',
-    transcript: body.artifact?.transcript ?? body.transcript ?? '',
+    transcript,
     rawPayloadJson: rawBody,
     receivedAt: new Date().toISOString(),
   };
@@ -657,7 +681,13 @@ export class GatewayService {
     body: VapiWebhookBody,
     rawBody: string,
     ctx: GrpcCallContext
-  ): Promise<intakeV1.IngestWebhookResponse> {
+  ): Promise<
+    intakeV1.IngestWebhookResponse | { readonly ignored: true; readonly eventType: string }
+  > {
+    const eventType = getVapiEventType(body);
+    if (eventType !== 'end-of-call-report') {
+      return { ignored: true, eventType };
+    }
     const intake = requireServiceClient(this.clients.intake, 'IntakeService');
     const rpcReq = extractVapiFields(body, rawBody, ctx.correlationId, this.defaultJurisdictionId);
     return intake.ingestWebhook(rpcReq, ctx);

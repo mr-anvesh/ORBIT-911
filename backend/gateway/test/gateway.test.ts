@@ -453,6 +453,31 @@ describe('@orbit/gateway integration', () => {
       transcript: 'Fire on 5th street',
     });
     expect(webhookRes.status).toBe(501);
+
+    // Non-end-of-call-report Vapi lifecycle events are acknowledged and ignored cleanly
+    const statusUpdateRes = await request(app)
+      .post('/v1/intake/webhooks/vapi')
+      .send({
+        message: {
+          type: 'status-update',
+          call: { id: 'call-123' },
+        },
+      });
+    expect(statusUpdateRes.status).toBe(200);
+    expect(statusUpdateRes.body).toEqual({ ignored: true, eventType: 'status-update' });
+
+    // Real Vapi web call payloads with null recordingUrl/customer.number and analysis.summary pass validation
+    const webCallSummaryRes = await request(app)
+      .post('/v1/intake/webhooks/vapi')
+      .send({
+        message: {
+          type: 'end-of-call-report',
+          artifact: { transcript: null, recordingUrl: null },
+          analysis: { summary: 'Caller reported smoke in hallway' },
+          call: { id: 'call-web-123', customer: { number: null } },
+        },
+      });
+    expect(webCallSummaryRes.status).toBe(501);
     expect(webhookRes.body.error.code).toBe('NOT_IMPLEMENTED');
   });
 

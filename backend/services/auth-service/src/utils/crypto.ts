@@ -166,7 +166,7 @@ function normalizePem(pem: string): string {
 export async function loadOrGenerateRsaKeyPair(
   options: LoadRsaKeyPairOptions = {}
 ): Promise<AuthKeyPair> {
-  const kid = options.kid ?? 'orbit-auth-rsa-1';
+  const baseKid = options.kid ?? 'orbit-auth-rsa-1';
   const hasPrivate = options.privateKeyPem !== undefined;
   const hasPublic = options.publicKeyPem !== undefined;
 
@@ -179,6 +179,7 @@ export async function loadOrGenerateRsaKeyPair(
 
   let privateKey: CryptoKey;
   let publicKey: CryptoKey;
+  let kid = baseKid;
 
   if (options.privateKeyPem !== undefined && options.publicKeyPem !== undefined) {
     privateKey = await importPKCS8(normalizePem(options.privateKeyPem), 'RS256');
@@ -187,6 +188,7 @@ export async function loadOrGenerateRsaKeyPair(
     const generated = await generateKeyPair('RS256', { modulusLength: 2048 });
     privateKey = generated.privateKey;
     publicKey = generated.publicKey;
+    kid = `${baseKid}-${randomBytes(4).toString('hex')}`;
   }
 
   const exported = await exportJWK(publicKey);

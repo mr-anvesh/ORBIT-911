@@ -346,6 +346,16 @@ describe('Zod boundary DTOs', () => {
     });
     expect('message' in vapiPayload).toBe(true);
 
+    const vapiWebCallPayload = VapiWebhookBodySchema.parse({
+      message: {
+        type: 'end-of-call-report',
+        artifact: { transcript: 'Medical emergency', recordingUrl: null },
+        analysis: { summary: 'Caller reports chest pain' },
+        call: { id: 'call-web-1', customer: { number: null }, metadata: null },
+      },
+    });
+    expect('message' in vapiWebCallPayload).toBe(true);
+
     const manual = ManualIntakeBodySchema.parse({
       transcript: 'Traffic collision on highway 101',
       callerPhone: '+15551234567',

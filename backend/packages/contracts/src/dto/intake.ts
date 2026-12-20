@@ -14,26 +14,31 @@ export const CreateCallSessionResponseSchema = z.object({
 export type CreateCallSessionResponse = z.infer<typeof CreateCallSessionResponseSchema>;
 
 export const VapiCallCustomerSchema = z.object({
-  number: z.string().min(1).optional(),
+  number: z.string().min(1).nullable().optional(),
 });
 
 export const VapiCallSchema = z.object({
-  id: z.string().min(1),
-  customer: VapiCallCustomerSchema.optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
+  id: z.string().min(1).optional(),
+  customer: VapiCallCustomerSchema.nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 export const VapiArtifactSchema = z.object({
-  transcript: z.string().optional(),
-  recordingUrl: z.url().optional(),
+  transcript: z.string().nullable().optional(),
+  recordingUrl: z.url().nullable().optional(),
+});
+
+export const VapiAnalysisSchema = z.object({
+  summary: z.string().nullable().optional(),
 });
 
 export const VapiWebhookMessageSchema = z.object({
   type: z.string().min(1),
-  artifact: VapiArtifactSchema.optional(),
-  call: VapiCallSchema.optional(),
-  transcript: z.string().optional(),
-  summary: z.string().optional(),
+  artifact: VapiArtifactSchema.nullable().optional(),
+  analysis: VapiAnalysisSchema.nullable().optional(),
+  call: VapiCallSchema.nullable().optional(),
+  transcript: z.string().nullable().optional(),
+  summary: z.string().nullable().optional(),
 });
 
 export const VapiNestedWebhookBodySchema = z.object({
@@ -43,12 +48,13 @@ export const VapiNestedWebhookBodySchema = z.object({
 
 export const VapiFlatWebhookBodySchema = z.object({
   type: z.string().min(1),
-  artifact: VapiArtifactSchema.optional(),
-  call: VapiCallSchema.optional(),
-  customer: VapiCallCustomerSchema.optional(),
+  artifact: VapiArtifactSchema.nullable().optional(),
+  analysis: VapiAnalysisSchema.nullable().optional(),
+  call: VapiCallSchema.nullable().optional(),
+  customer: VapiCallCustomerSchema.nullable().optional(),
   callId: z.string().min(1).optional(),
-  transcript: z.string().optional(),
-  summary: z.string().optional(),
+  transcript: z.string().nullable().optional(),
+  summary: z.string().nullable().optional(),
   correlationId: CorrelationIdSchema.optional(),
 });
 

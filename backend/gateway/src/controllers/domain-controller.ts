@@ -218,6 +218,10 @@ export function createDomainController(
         rawBody,
         buildGrpcContextFromRequest(req)
       );
+      if ('ignored' in response && response.ignored) {
+        res.status(200).json(response);
+        return;
+      }
       res.status(202).json(response);
     },
 
